@@ -1,0 +1,605 @@
+import Cocoa
+import WebKit
+
+// MARK: - Pure-Swift RFC 5322 / MIME Email Parser
+
+struct ParsedEmailDocument {
+    let subject: String
+    let from: String
+    let to: String
+    let cc: String
+    let dateHeader: String
+    let htmlBody: String
+}
+
+enum MIMEParser {
+    static func parse(rawSource: String, fallbackSubject: String, fallbackSender: String, fallbackDate: Date) -> ParsedEmailDocument {
+        let normalized = rawSource.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let (headers, body) = splitHeadersAndBody(normalized)
+
+        let subject = decodeRFC2047(headers["subject"] ?? "").nonEmpty ?? fallbackSubject
+        let from = decodeRFC2047(headers["from"] ?? "").nonEmpty ?? fallbackSender
+        let to = decodeRFC2047(headers["to"] ?? "")
+        let cc = decodeRFC2047(headers["cc"] ?? "")
+
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .medium
+        let dateStr = (headers["date"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? df.string(from: fallbackDate)
+
+        var htmlParts: [String] = []
+        var plainParts: [String] = []
+        var cidMap: [String: String] = [:] // cid -> data:...;base64,...
+
+        extractParts(headers: headers, body: body, htmlParts: &htmlParts, plainParts: &plainParts, cidMap: &cidMap)
+
+        var bodyHTML: String
+        if let firstHTML = htmlParts.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+            bodyHTML = firstHTML
+            // Replace cid: inline image references with offline data URLs
+            for (cid, dataURL) in cidMap {
+                bodyHTML = bodyHTML.replacingOccurrences(of: "cid:\(cid)", with: dataURL, options: .caseInsensitive)
+            }
+            bodyHTML = sanitizeHTMLForOfflinePDF(bodyHTML)
+        } else if let firstPlain = plainParts.first {
+            let escaped = escapeHTML(firstPlain)
+            let linked = linkifyPlainTextHTML(escaped)
+            bodyHTML = "<div class=\"plain-body\">\(linked)</div>"
+        } else {
+            let escaped = escapeHTML(body)
+            let linked = linkifyPlainTextHTML(escaped)
+            bodyHTML = "<div class=\"plain-body\">\(linked)</div>"
+        }
+
+        let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
+        let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
+
+        return ParsedEmailDocument(
+            subject: subject,
+            from: from,
+            to: to,
+            cc: cc,
+            dateHeader: dateStr,
+            htmlBody: fullHTML
+        )
+    }
+
+    private static func splitHeadersAndBody(_ raw: String) -> ([String: String], String) {
+        let headerSection: String
+        let bodySection: String
+        if let range = raw.range(of: "\n\n") {
+            headerSection = String(raw[..<range.lowerBound])
+            bodySection = String(raw[range.upperBound...])
+        } else {
+            return ([:], raw)
+        }
+
+        // Unfold RFC 5322 folded headers (\n followed by space or tab)
+        var unfoldedLines: [String] = []
+        for line in headerSection.split(separator: "\n", omittingEmptySubsequences: false) {
+            let s = String(line)
+            if (s.hasPrefix(" ") || s.hasPrefix("\t")), !unfoldedLines.isEmpty {
+                unfoldedLines[unfoldedLines.count - 1] += " " + s.trimmingCharacters(in: .whitespaces)
+            } else {
+                unfoldedLines.append(s)
+            }
+        }
+
+        var dict: [String: String] = [:]
+        for line in unfoldedLines {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+            let val = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if dict[key] == nil {
+                dict[key] = val
+            }
+        }
+        return (dict, bodySection)
+    }
+
+    private static func extractParts(
+        headers: [String: String],
+        body: String,
+        htmlParts: inout [String],
+        plainParts: inout [String],
+        cidMap: inout [String: String]
+    ) {
+        let contentType = headers["content-type"] ?? "text/plain; charset=utf-8"
+        let lowerCT = contentType.lowercased()
+        let mimeType = lowerCT.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? "text/plain"
+
+        if mimeType.hasPrefix("multipart/"), let boundary = extractParameter("boundary", from: contentType) {
+            let delimiter = "--" + boundary
+            let segments = body.components(separatedBy: delimiter)
+            for seg in segments.dropFirst() {
+                let trimmed = seg.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty || trimmed.hasPrefix("--") { continue }
+                let cleanedSeg = seg.hasPrefix("\n") ? String(seg.dropFirst()) : seg
+                let (partHeaders, partBody) = splitHeadersAndBody(cleanedSeg)
+                extractParts(headers: partHeaders, body: partBody, htmlParts: &htmlParts, plainParts: &plainParts, cidMap: &cidMap)
+            }
+            return
+        }
+
+        let encoding = (headers["content-transfer-encoding"] ?? "7bit").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let disposition = (headers["content-disposition"] ?? "").lowercased()
+
+        // Inline CID resource (logo / inline image)
+        if let rawCID = headers["content-id"], mimeType.hasPrefix("image/") {
+            let cid = rawCID.trimmingCharacters(in: CharacterSet(charactersIn: " <>\""))
+            if !cid.isEmpty, let decodedData = decodeTransferEncoding(body, encoding: encoding) {
+                cidMap[cid] = "data:\(mimeType);base64,\(decodedData.base64EncodedString())"
+            }
+            return
+        }
+
+        // Skip file attachments when extracting email body
+        if disposition.hasPrefix("attachment") {
+            return
+        }
+
+        if mimeType == "text/html" || mimeType == "text/plain" {
+            let charset = extractParameter("charset", from: contentType) ?? "utf-8"
+            let decodedText: String
+            if let data = decodeTransferEncoding(body, encoding: encoding) {
+                decodedText = decodeString(data, charset: charset)
+            } else {
+                decodedText = body
+            }
+            if mimeType == "text/html" {
+                htmlParts.append(decodedText)
+            } else {
+                plainParts.append(decodedText)
+            }
+        }
+    }
+
+    private static func extractParameter(_ name: String, from headerValue: String) -> String? {
+        let pattern = "(?i)(?:^|;)\\s*" + NSRegularExpression.escapedPattern(for: name) + "\\s*=\\s*(?:\"([^\"]+)\"|([^;\\s]+))"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(headerValue.startIndex..<headerValue.endIndex, in: headerValue)
+        guard let match = regex.firstMatch(in: headerValue, range: range) else { return nil }
+        if let r1 = Range(match.range(at: 1), in: headerValue) {
+            return String(headerValue[r1])
+        }
+        if let r2 = Range(match.range(at: 2), in: headerValue) {
+            return String(headerValue[r2])
+        }
+        return nil
+    }
+
+    private static func decodeTransferEncoding(_ body: String, encoding: String) -> Data? {
+        switch encoding {
+        case "base64":
+            return Data(base64Encoded: body, options: .ignoreUnknownCharacters)
+        case "quoted-printable":
+            return decodeQuotedPrintable(body)
+        default:
+            return body.data(using: .utf8) ?? body.data(using: .isoLatin1)
+        }
+    }
+
+    private static func decodeQuotedPrintable(_ input: String) -> Data {
+        let bytes = Array(input.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 0x3D { // '='
+                if i + 1 < bytes.count && bytes[i + 1] == 0x0A { // soft line break =\n
+                    i += 2
+                    continue
+                }
+                if i + 2 < bytes.count,
+                   let hi = hexVal(bytes[i + 1]),
+                   let lo = hexVal(bytes[i + 2]) {
+                    out.append((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+            }
+            out.append(b)
+            i += 1
+        }
+        return Data(out)
+    }
+
+    private static func hexVal(_ b: UInt8) -> UInt8? {
+        switch b {
+        case 0x30...0x39: return b - 0x30
+        case 0x41...0x46: return b - 0x41 + 10
+        case 0x61...0x66: return b - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private static func decodeString(_ data: Data, charset: String) -> String {
+        let cs = charset.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+        switch cs {
+        case "utf-8", "utf8":
+            return String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .windowsCP1252)
+                ?? String(data: data, encoding: .isoLatin1)
+                ?? ""
+        case "iso-8859-1", "latin1", "latin-1":
+            return String(data: data, encoding: .isoLatin1) ?? String(data: data, encoding: .utf8) ?? ""
+        case "windows-1252", "cp1252":
+            return String(data: data, encoding: .windowsCP1252) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        case "iso-8859-15":
+            return String(data: data, encoding: .isoLatin2) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        default:
+            let cfEnc = CFStringConvertIANACharSetNameToEncoding(cs as CFString)
+            if cfEnc != kCFStringEncodingInvalidId {
+                let nsEnc = CFStringConvertEncodingToNSStringEncoding(cfEnc)
+                if let decoded = String(data: data, encoding: String.Encoding(rawValue: nsEnc)) {
+                    return decoded
+                }
+            }
+            return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        }
+    }
+
+    /// Decodes RFC 2047 encoded-words (=?UTF-8?B?...?= and =?UTF-8?Q?...?=)
+    private static func decodeRFC2047(_ input: String) -> String {
+        guard input.contains("=?") else { return input }
+        // Collapse whitespace between adjacent encoded words per RFC 2047
+        var s = input
+        if let sepRegex = try? NSRegularExpression(pattern: "\\?=\\s+=\\?") {
+            let r = NSRange(s.startIndex..<s.endIndex, in: s)
+            s = sepRegex.stringByReplacingMatches(in: s, range: r, withTemplate: "?==?")
+        }
+        guard let regex = try? NSRegularExpression(pattern: "=\\?([^?]+)\\?([BbQq])\\?([^?]+)\\?=") else {
+            return s
+        }
+        var result = ""
+        var lastEnd = s.startIndex
+        let matches = regex.matches(in: s, range: NSRange(s.startIndex..<s.endIndex, in: s))
+        for m in matches {
+            guard let fullR = Range(m.range, in: s),
+                  let csR = Range(m.range(at: 1), in: s),
+                  let encR = Range(m.range(at: 2), in: s),
+                  let payloadR = Range(m.range(at: 3), in: s) else { continue }
+            result += s[lastEnd..<fullR.lowerBound]
+            let charset = String(s[csR])
+            let enc = String(s[encR]).uppercased()
+            let payload = String(s[payloadR])
+            if enc == "B", let data = Data(base64Encoded: payload) {
+                result += decodeString(data, charset: charset)
+            } else if enc == "Q" {
+                let qNormalized = payload.replacingOccurrences(of: "_", with: " ")
+                let data = decodeQuotedPrintable(qNormalized)
+                result += decodeString(data, charset: charset)
+            } else {
+                result += s[fullR]
+            }
+            lastEnd = fullR.upperBound
+        }
+        result += s[lastEnd...]
+        return result
+    }
+
+    private static func sanitizeHTMLForOfflinePDF(_ html: String) -> String {
+        var out = html
+        let stripPatterns = [
+            "(?is)<script\\b[^>]*>.*?</script>",
+            "(?is)<iframe\\b[^>]*>.*?</iframe>",
+            "(?is)<object\\b[^>]*>.*?</object>",
+            "(?is)<embed\\b[^>]*>",
+            "(?is)<link\\b[^>]*rel\\s*=\\s*[\"']?stylesheet[\"']?[^>]*>",
+            "(?is)<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?(?:refresh|content-security-policy)[\"']?[^>]*>"
+        ]
+        for p in stripPatterns {
+            if let rx = try? NSRegularExpression(pattern: p) {
+                let range = NSRange(out.startIndex..<out.endIndex, in: out)
+                out = rx.stringByReplacingMatches(in: out, range: range, withTemplate: "")
+            }
+        }
+        return out
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        return text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+    }
+
+    private static func linkifyPlainTextHTML(_ escapedHTML: String) -> String {
+        let pattern = "(https?://[^\\s<>\"'\\)]+)"
+        guard let rx = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return escapedHTML
+        }
+        let range = NSRange(escapedHTML.startIndex..<escapedHTML.endIndex, in: escapedHTML)
+        return rx.stringByReplacingMatches(in: escapedHTML, range: range, withTemplate: "<a href=\"$1\">$1</a>")
+    }
+
+    private static func buildHeaderBannerHTML(subject: String, from: String, to: String, cc: String, date: String) -> String {
+        var rows = ""
+        rows += "<tr><td class=\"hdr-k\">From:</td><td class=\"hdr-v\">\(escapeHTML(from))</td></tr>"
+        if !to.isEmpty {
+            rows += "<tr><td class=\"hdr-k\">To:</td><td class=\"hdr-v\">\(escapeHTML(to))</td></tr>"
+        }
+        if !cc.isEmpty {
+            rows += "<tr><td class=\"hdr-k\">Cc:</td><td class=\"hdr-v\">\(escapeHTML(cc))</td></tr>"
+        }
+        rows += "<tr><td class=\"hdr-k\">Date:</td><td class=\"hdr-v\">\(escapeHTML(date))</td></tr>"
+
+        return """
+        <div class="mpe-header-banner">
+            <div class="mpe-subject">\(escapeHTML(subject.isEmpty ? "(No Subject)" : subject))</div>
+            <table class="mpe-hdr-table">\(rows)</table>
+        </div>
+        """
+    }
+
+    private static func assemblePrintableHTML(headerBlock: String, bodyHTML: String) -> String {
+        // Strict offline CSP blocks slow/dead remote tracking pixels, remote CSS, and webfonts
+        // in 0 ms while allowing inline data: images (cid:) and preserving all clickable <a href> links.
+        let offlineCSP = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' data:; img-src data:; font-src data:;\">"
+        let styleBlock = """
+        \(offlineCSP)
+        <style>
+            @page { size: A4; margin: 12mm; }
+            html, body { background: #ffffff !important; color: #111111; margin: 0; padding: 0; font-family: -apple-system, Helvetica, Arial, sans-serif; font-size: 11pt; line-height: 1.45; }
+            .mpe-header-banner { border-bottom: 1.5px solid #d0d7de; padding: 0 0 10px 0; margin: 0 0 14px 0; font-family: -apple-system, Helvetica, Arial, sans-serif; }
+            .mpe-subject { font-size: 14pt; font-weight: 700; color: #111111; margin-bottom: 6px; word-wrap: break-word; }
+            .mpe-hdr-table { border-collapse: collapse; font-size: 9.5pt; color: #333333; width: 100%; }
+            .mpe-hdr-table td { padding: 1.5px 6px 1.5px 0; vertical-align: top; }
+            .mpe-hdr-table td.hdr-k { font-weight: 600; color: #555555; width: 52px; white-space: nowrap; }
+            .mpe-hdr-table td.hdr-v { word-break: break-word; }
+            .plain-body { white-space: pre-wrap; word-wrap: break-word; font-family: -apple-system, Helvetica, Arial, sans-serif; font-size: 10.5pt; }
+            img { max-width: 100% !important; height: auto !important; }
+            a { color: #0b57d0; text-decoration: underline; }
+        </style>
+        """
+
+        let lower = bodyHTML.lowercased()
+        if let bodyTagRange = bodyHTML.range(of: "<body[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+            var injected = bodyHTML
+            injected.insert(contentsOf: "\n" + headerBlock + "\n", at: bodyTagRange.upperBound)
+            if let headOpen = injected.range(of: "<head[^>]*>", options: [.regularExpression, .caseInsensitive]) {
+                injected.insert(contentsOf: "\n" + styleBlock + "\n", at: headOpen.upperBound)
+            } else if let headClose = injected.range(of: "</head>", options: .caseInsensitive) {
+                injected.insert(contentsOf: "\n" + styleBlock + "\n", at: headClose.lowerBound)
+            } else {
+                injected = styleBlock + "\n" + injected
+            }
+            return injected
+        } else if lower.contains("<html") {
+            return styleBlock + "\n" + headerBlock + "\n" + bodyHTML
+        } else {
+            return """
+            <!DOCTYPE html>
+            <html>
+            <head><meta charset="utf-8">\(styleBlock)</head>
+            <body>
+            \(headerBlock)
+            \(bodyHTML)
+            </body>
+            </html>
+            """
+        }
+    }
+}
+
+private extension String {
+    var nonEmpty: String? {
+        let t = trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+}
+
+// MARK: - Isolated Offline WKWebView HTML-to-PDF Renderer (Preserves Clickable Links)
+
+enum HTMLToPDFError: LocalizedError {
+    case timeout
+    case renderFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .timeout: return "HTML-to-PDF rendering timed out."
+        case .renderFailed(let msg): return "HTML-to-PDF failed: \(msg)"
+        }
+    }
+}
+
+final class HTMLToPDFExporter {
+    /// Renders an HTML string into a paginated A4 vector PDF preserving selectable text & clickable links.
+    /// Safe to call from a background worker queue (dispatches WebKit work onto main thread).
+    static func renderHTMLToPDF(html: String, destinationURL: URL) throws {
+        let sema = DispatchSemaphore(value: 0)
+        var renderError: Error?
+
+        DispatchQueue.main.async {
+            let job = SingleRenderJob(html: html, destinationURL: destinationURL) { err in
+                renderError = err
+                sema.signal()
+            }
+            job.start()
+        }
+
+        let waitResult = sema.wait(timeout: .now() + 20.0)
+        if waitResult == .timedOut {
+            throw HTMLToPDFError.timeout
+        }
+        if let err = renderError {
+            throw err
+        }
+        guard FileManager.default.fileExists(atPath: destinationURL.path) else {
+            throw HTMLToPDFError.renderFailed("PDF output file was not written.")
+        }
+    }
+
+    private final class SingleRenderJob: NSObject, WKNavigationDelegate {
+        private static var activeJobs: Set<SingleRenderJob> = []
+
+        private let html: String
+        private let destinationURL: URL
+        private let completion: (Error?) -> Void
+        private var offscreenWindow: NSWindow?
+        private var webView: WKWebView?
+        private var exportStarted = false
+        private var finished = false
+
+        init(html: String, destinationURL: URL, completion: @escaping (Error?) -> Void) {
+            self.html = html
+            self.destinationURL = destinationURL
+            self.completion = completion
+            super.init()
+        }
+
+        func start() {
+            SingleRenderJob.activeJobs.insert(self)
+
+            let config = WKWebViewConfiguration()
+            config.defaultWebpagePreferences.allowsContentJavaScript = false
+            config.websiteDataStore = .nonPersistent()
+
+            let win = NSWindow(
+                contentRect: NSRect(x: -12000, y: -12000, width: 595, height: 842),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 595, height: 842), configuration: config)
+            wv.navigationDelegate = self
+            win.contentView = wv
+
+            self.offscreenWindow = win
+            self.webView = wv
+
+            wv.loadHTMLString(html, baseURL: nil)
+
+            // If WebKit hasn't fired didFinish after 4.5 s (e.g. huge/malformed HTML),
+            // stop any pending load and export what has rendered instead of timing out.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4.5) { [weak self] in
+                guard let self = self, !self.finished, !self.exportStarted else { return }
+                self.webView?.stopLoading()
+                self.exportPDF()
+            }
+
+            // Hard safety timeout on main queue
+            DispatchQueue.main.asyncAfter(deadline: .now() + 18.0) { [weak self] in
+                self?.finish(error: HTMLToPDFError.timeout)
+            }
+        }
+
+        func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            // Allow only initial loadHTMLString; block any remote redirects/navigation
+            if navigationAction.navigationType == .other && (navigationAction.request.url?.scheme == nil || navigationAction.request.url?.absoluteString == "about:blank") {
+                decisionHandler(.allow)
+            } else {
+                decisionHandler(.cancel)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            // Brief settle delay so layout & inline data-URL images finish decoding
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                self?.exportPDF()
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            // Ignore NSURLErrorCancelled triggered by our own stopLoading() fallback
+            if (error as NSError).code == NSURLErrorCancelled { return }
+            finish(error: HTMLToPDFError.renderFailed(error.localizedDescription))
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            if (error as NSError).code == NSURLErrorCancelled { return }
+            finish(error: HTMLToPDFError.renderFailed(error.localizedDescription))
+        }
+
+        private func exportPDF() {
+            guard !finished, !exportStarted, let wv = webView else { return }
+            exportStarted = true
+
+            // Primary: paginated A4 NSPrintOperation (preserves vector text & clickable <a href> PDF link annotations!)
+            let printInfo = NSPrintInfo()
+            printInfo.paperSize = NSSize(width: 595.28, height: 841.89) // A4 in points
+            printInfo.topMargin = 32
+            printInfo.bottomMargin = 32
+            printInfo.leftMargin = 32
+            printInfo.rightMargin = 32
+            printInfo.horizontalPagination = .fit
+            printInfo.verticalPagination = .automatic
+            printInfo.jobDisposition = .save
+            printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = destinationURL
+
+            let printOp = wv.printOperation(with: printInfo)
+            printOp.showsPrintPanel = false
+            printOp.showsProgressPanel = false
+
+            if let win = offscreenWindow {
+                printOp.runModal(for: win, delegate: self, didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
+            } else {
+                fallbackCreatePDF(wv)
+            }
+        }
+
+        @objc private func printOperationDidRun(_ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
+            // NSConcretePrintOperation may invoke didRunSelector on a background NSThread —
+            // always marshal back to the main thread before touching WKWebView / NSWindow!
+            if !Thread.isMainThread {
+                DispatchQueue.main.async { [weak self] in
+                    self?.handlePrintOperationFinished(success: success)
+                }
+                return
+            }
+            handlePrintOperationFinished(success: success)
+        }
+
+        private func handlePrintOperationFinished(success: Bool) {
+            guard !finished else { return }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: destinationURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            if success && size > 0 {
+                finish(error: nil)
+            } else if let wv = webView {
+                fallbackCreatePDF(wv)
+            } else {
+                finish(error: HTMLToPDFError.renderFailed("Print operation did not produce PDF."))
+            }
+        }
+
+        private func fallbackCreatePDF(_ wv: WKWebView) {
+            let pdfCfg = WKPDFConfiguration()
+            wv.createPDF(configuration: pdfCfg) { [weak self] result in
+                guard let self = self, !self.finished else { return }
+                switch result {
+                case .success(let data):
+                    do {
+                        try data.write(to: self.destinationURL, options: .atomic)
+                        self.finish(error: nil)
+                    } catch {
+                        self.finish(error: error)
+                    }
+                case .failure(let err):
+                    self.finish(error: HTMLToPDFError.renderFailed(err.localizedDescription))
+                }
+            }
+        }
+
+        private func finish(error: Error?) {
+            if !Thread.isMainThread {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finish(error: error)
+                }
+                return
+            }
+            guard !finished else { return }
+            finished = true
+            webView?.navigationDelegate = nil
+            webView = nil
+            offscreenWindow?.orderOut(nil)
+            offscreenWindow = nil
+            SingleRenderJob.activeJobs.remove(self)
+            completion(error)
+        }
+    }
+}

@@ -1,0 +1,22 @@
+# macOS system files
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Build artifacts & release packages
+build/
+dist/
+*.app/
+*.zip
+*.sha256
+*.dmg
+
+# Swift / Xcode / Editor files
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+.vscode/
+.idea/

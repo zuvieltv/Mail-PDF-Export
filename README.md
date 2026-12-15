@@ -1,0 +1,96 @@
+# Mail-PDF-Export
+
+Native macOS app (Universal Binary for Apple Silicon & Intel, macOS 13.0+) for exporting Apple Mail messages and attachments as clean, organized PDFs — featuring Transnomino-style **File Naming**, automatic **Date Subfolders** (*Year / Month / KW*), selectable **HTML-to-PDF** export (preserving clickable hyperlinks), and optional on-device **Apple Vision OCR** for searchable PDFs.
+
+**100% local & offline** — zero cloud services, zero telemetry, zero third-party dependencies.
+
+---
+
+## Download
+
+Download the latest ready-to-use macOS app (`Mail-PDF-Export.zip` + `Mail-PDF-Export.zip.sha256`) from **[GitHub Releases](https://github.com/zuvieltv/Mail-PDF-Export/releases/latest)**.
+
+---
+
+## 1. Installation on a Mac
+
+1. **Verify Integrity (recommended):**
+   In Terminal inside your download folder (both `Mail-PDF-Export.zip` and `Mail-PDF-Export.zip.sha256` must be in the same folder):
+   ```bash
+   shasum -a 256 -c Mail-PDF-Export.zip.sha256
+   ```
+   Expected output: `Mail-PDF-Export.zip: OK`
+
+2. **Extract & Move to `/Applications`:**
+   - Double-click `Mail-PDF-Export.zip` to extract it.
+   - Move `Mail-PDF-Export.app` into **`/Applications`** (protects the app bundle from modification by standard user processes).
+
+3. **One-Time macOS Permissions on First Launch:**
+   - Because the free GitHub release is ad-hoc signed (not Apple-notarized), right-click `Mail-PDF-Export.app` → **Open** on first launch. If macOS blocks it, open **System Settings → Privacy & Security**, scroll to the bottom, and click **Open Anyway**.
+   - **Allow Automation:** When prompted on first run, allow **Mail-PDF-Export** to control **Mail** and **System Events** (*System Settings → Privacy & Security → Automation*).
+   - **Enable Device Control / Accessibility (only needed for *Apple Mail Native Print* mode — not needed for *HTML-to-PDF* mode!):**
+     - **macOS 27+ (GoldenGate):** *System Settings → Privacy & Security → Device Control and Data Access* (German macOS: *Gerätesteuerung und Datenzugriff*) → click **`+`**, select `/Applications/Mail-PDF-Export.app`, and enable the toggle.
+     - **macOS 13–26:** *System Settings → Privacy & Security → Accessibility* → click **`+`**, add `/Applications/Mail-PDF-Export.app`, and enable the toggle.
+     - *(Tip after updating the app: remove the old entry with `−` and re-add the new version with `+`.)*
+
+---
+
+## 2. Usage & Features
+
+- **Readme / Help (`Cmd+?`):** Opens the built-in Quick-Start Guide directly inside the app.
+- **Destination Folder (`Choose Folder…` / `Cmd+O`):** Set or change your export folder before starting. Saved automatically under `~/Library/Application Support/Mail-PDF-Export/target_folder.txt`.
+- **PDF Export Mode (`PDF export mode` selector or `Workflow → PDF Export Mode`):**
+  - **Apple Mail Native Print (default):** Exports via Apple Mail's built-in *Export as PDF…* print engine.
+  - **HTML-to-PDF (clickable links):** Reads the email's full RFC 5322 / MIME source directly from Apple Mail, decodes headers, `text/html` (or auto-linkified `text/plain`), and inline `cid:` images, and renders a paginated A4 vector PDF offline via an isolated, JavaScript-free `WKWebView`. All `<a href="...">` hyperlinks stay clickable, runs fast in the background, and does **not** require Device Control / Accessibility permission.
+- **Integrated PDF OCR (`PDF OCR` selector or `Workflow → PDF OCR`):**
+  - **Off** (default)
+  - **Mail PDFs & PDF Attachments**
+  - **Mail PDFs only**
+  - **PDF Attachments only**
+  Uses Apple's native on-device **Vision** framework (German & English, hardware-accelerated) to embed an invisible, Spotlight-searchable text layer into scanned PDFs and image-based emails — while preserving original vector sharpness and every clickable PDF link annotation. Pages that already contain complete selectable text are left untouched.
+- **Automatic Date Subfolders (`Date subfolders` selector, `Workflow → Date Subfolders`, or inside `File Naming & Subfolders…`):**
+  Organizes exported Mail PDFs and attachments automatically using ISO-8601 calendar weeks (`KW01`–`KW53`):
+  `Off`, `Year / Month / KW` (`2026/12/KW51/`), `Year / Month` (`2026/12/`), `Year / KW` (`2026/KW51/`), `Month / KW` (`2026-12/KW51/`), `Year only`, `Month only`, `KW only`.
+- **File Naming & Subfolders (`Workflow → File Naming & Subfolders…` / `Cmd+N` — Transnomino-Style):**
+  Base templates with clickable placeholders (`{date}`, `{time}`, `{subject}`, `{sender}`, `{sender_email}`, `{index}`, `{type}`, `{attachment}`, `{mailbox}`, `{num}`, etc.), sequential renaming rules (Find & Replace with Regex, Prefix/Suffix, Change Case, Numbering, Trim/Max Length, Diacritics/ASCII, Replace Spaces), presets, and live preview (including real emails from Apple Mail).
+- **Workflow Controls:**
+  - **Start Export (`Cmd+R`)**, **Pause / Resume (`Cmd+P`)**, **Stop (`Cmd+.`)**, **Quit (`Cmd+Q`)**.
+
+---
+
+## 3. Build from Source
+
+Requires macOS with Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+git clone https://github.com/zuvieltv/Mail-PDF-Export.git
+cd Mail-PDF-Export
+./build.sh
+```
+
+The script compiles a Universal Binary (`arm64` + `x86_64`), packages `build/Mail-PDF-Export.app`, ad-hoc signs it, and creates `build/Mail-PDF-Export.zip` along with `build/Mail-PDF-Export.zip.sha256`.
+
+---
+
+## 4. Security & Privacy
+
+- **100% Local & Offline:** No cloud OCR, no external servers, no telemetry, no third-party libraries, no background daemon. Both HTML-to-PDF rendering and Vision OCR run strictly on-device.
+- **Hardened HTML-to-PDF Rendering:** Strips `<script>`, `<iframe>`, `<object>`, and `<embed>` tags, disables JavaScript (`allowsContentJavaScript = false`), uses a non-persistent `WKWebsiteDataStore`, and blocks external navigation/redirects.
+- **Zero Shell Execution:** All filesystem operations, subfolder creation, permissions, OCR, and file timestamps use native macOS APIs (zero `/bin/sh` invocations).
+- **Minimal `Info.plist`:** Declares only `NSAppleEventsUsageDescription`.
+- **Input & Path Hardening:** Every final filename is sanitized against path traversal (`..`), control characters, and Unicode Bidi spoofing (`U+202E`). Subfolder targets are verified to stay strictly inside the destination folder. Attachments are saved passively and never executed.
+- **Protected Settings & Clipboard Safety:** Config files use `0700`/`0600` owner-only permissions. Existing clipboard contents are backed up before export and restored afterward.
+- **Auditable Source Code:** Full Swift source code is in `src/` (`main.swift`, `MailPDFExport.swift`, `NamingEngine.swift`, `ExportOptions.swift`, `HTMLToPDFExporter.swift`, `PDFOCREngine.swift`).
+
+### Optional for IT Teams: Official Apple Signing & Notarization
+```bash
+SIGN_IDENTITY="Developer ID Application: <NAME (TEAMID)>" ./build.sh
+xcrun notarytool submit build/Mail-PDF-Export.zip --keychain-profile "<PROFILE>" --wait
+xcrun stapler staple build/Mail-PDF-Export.app
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

@@ -1,0 +1,47 @@
+name: Build and Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Universal Binary & Release Archive
+        run: |
+          chmod +x ./build.sh
+          ./build.sh
+
+      - name: Verify archive checksum
+        run: |
+          cd build
+          shasum -a 256 -c Mail-PDF-Export.zip.sha256
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mail-PDF-Export-macOS
+          path: |
+            build/Mail-PDF-Export.zip
+            build/Mail-PDF-Export.zip.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            build/Mail-PDF-Export.zip \
+            build/Mail-PDF-Export.zip.sha256 \
+            --title "Mail-PDF-Export $TAG" \
+            --generate-notes
