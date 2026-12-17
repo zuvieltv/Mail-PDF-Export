@@ -27,7 +27,7 @@ jobs:
           shasum -a 256 -c Mail-PDF-Export.zip.sha256
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: Mail-PDF-Export-macOS
           path: |
