@@ -3,6 +3,14 @@ import WebKit
 
 // MARK: - Pure-Swift RFC 5322 / MIME Email Parser
 
+struct MIMEAttachment {
+    let filename: String
+    let mimeType: String
+    let data: Data
+    let isInlineCID: Bool
+    let isLikelyPartial: Bool
+}
+
 struct ParsedEmailDocument {
     let subject: String
     let from: String
@@ -10,9 +18,19 @@ struct ParsedEmailDocument {
     let cc: String
     let dateHeader: String
     let htmlBody: String
+    let attachments: [MIMEAttachment]
 }
 
 enum MIMEParser {
+    private struct RawAttachmentPart {
+        let filename: String
+        let mimeType: String
+        let data: Data
+        let contentID: String?
+        let isInlineDisposition: Bool
+        let isLikelyPartial: Bool
+    }
+
     static func parse(rawSource: String, fallbackSubject: String, fallbackSender: String, fallbackDate: Date) -> ParsedEmailDocument {
         let normalized = rawSource.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let (headers, body) = splitHeadersAndBody(normalized)
@@ -30,14 +48,27 @@ enum MIMEParser {
         var htmlParts: [String] = []
         var plainParts: [String] = []
         var cidMap: [String: String] = [:] // cid -> data:...;base64,...
+        var rawAttachments: [RawAttachmentPart] = []
 
-        extractParts(headers: headers, body: body, htmlParts: &htmlParts, plainParts: &plainParts, cidMap: &cidMap)
+        extractParts(
+            headers: headers,
+            body: body,
+            htmlParts: &htmlParts,
+            plainParts: &plainParts,
+            cidMap: &cidMap,
+            attachments: &rawAttachments
+        )
 
+        var usedCIDs: Set<String> = []
         var bodyHTML: String
         if let firstHTML = htmlParts.first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
             bodyHTML = firstHTML
             // Replace cid: inline image references with offline data URLs
+            let lowerHTML = bodyHTML.lowercased()
             for (cid, dataURL) in cidMap {
+                if lowerHTML.contains("cid:\(cid.lowercased())") {
+                    usedCIDs.insert(cid.lowercased())
+                }
                 bodyHTML = bodyHTML.replacingOccurrences(of: "cid:\(cid)", with: dataURL, options: .caseInsensitive)
             }
             bodyHTML = sanitizeHTMLForOfflinePDF(bodyHTML)
@@ -51,6 +82,19 @@ enum MIMEParser {
             bodyHTML = "<div class=\"plain-body\">\(linked)</div>"
         }
 
+        let finalAttachments: [MIMEAttachment] = rawAttachments.map { raw in
+            let cidLower = raw.contentID?.lowercased()
+            let referencedInHTML = cidLower.map { usedCIDs.contains($0) } ?? false
+            let inlineImage = raw.mimeType.hasPrefix("image/") && (referencedInHTML || (raw.contentID != nil && raw.isInlineDisposition))
+            return MIMEAttachment(
+                filename: raw.filename,
+                mimeType: raw.mimeType,
+                data: raw.data,
+                isInlineCID: inlineImage,
+                isLikelyPartial: raw.isLikelyPartial
+            )
+        }
+
         let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
         let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
 
@@ -60,7 +104,45 @@ enum MIMEParser {
             to: to,
             cc: cc,
             dateHeader: dateStr,
-            htmlBody: fullHTML
+            htmlBody: fullHTML,
+            attachments: finalAttachments
+        )
+    }
+
+    /// Builds a clean printable A4 HTML document from lightweight Apple Mail text content (fallback when raw MIME source times out).
+    static func buildFallbackDocument(
+        subject: String,
+        from: String,
+        to: String,
+        cc: String,
+        date: Date,
+        plainBody: String,
+        notice: String? = nil
+    ) -> ParsedEmailDocument {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .medium
+        let dateStr = df.string(from: date)
+
+        let escaped = escapeHTML(plainBody)
+        let linked = linkifyPlainTextHTML(escaped)
+        var bodyHTML = ""
+        if let notice = notice, !notice.isEmpty {
+            bodyHTML += "<div style=\"font-size:8.5pt;color:#666666;background:#f6f8fa;border:1px solid #d0d7de;border-radius:4px;padding:6px 8px;margin-bottom:10px;\">\(escapeHTML(notice))</div>"
+        }
+        bodyHTML += "<div class=\"plain-body\">\(linked)</div>"
+
+        let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
+        let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
+
+        return ParsedEmailDocument(
+            subject: subject,
+            from: from,
+            to: to,
+            cc: cc,
+            dateHeader: dateStr,
+            htmlBody: fullHTML,
+            attachments: []
         )
     }
 
@@ -102,7 +184,8 @@ enum MIMEParser {
         body: String,
         htmlParts: inout [String],
         plainParts: inout [String],
-        cidMap: inout [String: String]
+        cidMap: inout [String: String],
+        attachments: inout [RawAttachmentPart]
     ) {
         let contentType = headers["content-type"] ?? "text/plain; charset=utf-8"
         let lowerCT = contentType.lowercased()
@@ -116,25 +199,67 @@ enum MIMEParser {
                 if trimmed.isEmpty || trimmed.hasPrefix("--") { continue }
                 let cleanedSeg = seg.hasPrefix("\n") ? String(seg.dropFirst()) : seg
                 let (partHeaders, partBody) = splitHeadersAndBody(cleanedSeg)
-                extractParts(headers: partHeaders, body: partBody, htmlParts: &htmlParts, plainParts: &plainParts, cidMap: &cidMap)
+                extractParts(
+                    headers: partHeaders,
+                    body: partBody,
+                    htmlParts: &htmlParts,
+                    plainParts: &plainParts,
+                    cidMap: &cidMap,
+                    attachments: &attachments
+                )
             }
             return
         }
 
         let encoding = (headers["content-transfer-encoding"] ?? "7bit").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let disposition = (headers["content-disposition"] ?? "").lowercased()
+        let rawDisposition = headers["content-disposition"] ?? ""
+        let disposition = rawDisposition.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isExplicitAttachment = disposition.hasPrefix("attachment")
+        let isInlineDisposition = disposition.hasPrefix("inline")
+        let partFilename = extractAttachmentFilename(contentDisposition: rawDisposition, contentType: contentType)
+        let rawCID = headers["content-id"]?.trimmingCharacters(in: CharacterSet(charactersIn: " <>\""))
+        let cleanCID = (rawCID?.isEmpty == false) ? rawCID : nil
+        let isApplePartialHeader = headers["x-apple-content-length"] != nil
 
         // Inline CID resource (logo / inline image)
-        if let rawCID = headers["content-id"], mimeType.hasPrefix("image/") {
-            let cid = rawCID.trimmingCharacters(in: CharacterSet(charactersIn: " <>\""))
-            if !cid.isEmpty, let decodedData = decodeTransferEncoding(body, encoding: encoding) {
+        if let cid = cleanCID, mimeType.hasPrefix("image/") {
+            let decodedData = decodeTransferEncoding(body, encoding: encoding) ?? Data()
+            if !decodedData.isEmpty {
                 cidMap[cid] = "data:\(mimeType);base64,\(decodedData.base64EncodedString())"
+            }
+            // Keep as candidate attachment too (tagged with contentID) so user can choose whether to skip inline images
+            if let fname = partFilename, !fname.isEmpty {
+                attachments.append(RawAttachmentPart(
+                    filename: fname,
+                    mimeType: mimeType,
+                    data: decodedData,
+                    contentID: cid,
+                    isInlineDisposition: isInlineDisposition || !isExplicitAttachment,
+                    isLikelyPartial: decodedData.isEmpty && isApplePartialHeader
+                ))
             }
             return
         }
 
-        // Skip file attachments when extracting email body
-        if disposition.hasPrefix("attachment") {
+        // Non-body attachments (PDFs, calendar .ics, documents, images, explicit text attachments, etc.)
+        let isBodyText = (mimeType == "text/html" || mimeType == "text/plain") && !isExplicitAttachment && partFilename == nil
+        let isNonBodyAttachment = isExplicitAttachment
+            || (partFilename != nil && !isBodyText)
+            || (!mimeType.hasPrefix("text/") && mimeType != "application/pkcs7-signature" && mimeType != "application/pgp-signature")
+            || mimeType == "text/calendar"
+
+        if isNonBodyAttachment {
+            let decodedData = decodeTransferEncoding(body, encoding: encoding) ?? Data()
+            let fname = partFilename?.nonEmpty ?? defaultFilename(forMimeType: mimeType)
+            let partial = decodedData.isEmpty && (isApplePartialHeader || body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            attachments.append(RawAttachmentPart(
+                filename: fname,
+                mimeType: mimeType,
+                data: decodedData,
+                contentID: cleanCID,
+                isInlineDisposition: isInlineDisposition,
+                isLikelyPartial: partial
+            ))
             return
         }
 
@@ -151,6 +276,108 @@ enum MIMEParser {
             } else {
                 plainParts.append(decodedText)
             }
+        }
+    }
+
+    private static func extractAttachmentFilename(contentDisposition: String, contentType: String) -> String? {
+        if let extVal = extractRFC2231Parameter("filename", from: contentDisposition), !extVal.isEmpty {
+            return extVal
+        }
+        if let rawVal = extractParameter("filename", from: contentDisposition) {
+            let decoded = decodeRFC2047(rawVal).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decoded.isEmpty { return decoded }
+        }
+        if let extVal = extractRFC2231Parameter("name", from: contentType), !extVal.isEmpty {
+            return extVal
+        }
+        if let rawVal = extractParameter("name", from: contentType) {
+            let decoded = decodeRFC2047(rawVal).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !decoded.isEmpty { return decoded }
+        }
+        return nil
+    }
+
+    /// Decodes RFC 2231 extended parameters (e.g. filename*=UTF-8''Rechnung%20M%C3%A4rz.pdf or split filename*0*=...; filename*1*=...)
+    private static func extractRFC2231Parameter(_ name: String, from headerValue: String) -> String? {
+        // 1) Single parameter: name*=charset'lang'percent-encoded
+        if let single = extractParameter(name + "*", from: headerValue) {
+            return decodeRFC2231Value(single)
+        }
+        // 2) Continuation parameters: name*0*=...; name*1*=... or name*0=...; name*1=...
+        let escapedName = NSRegularExpression.escapedPattern(for: name)
+        let pattern = "(?i)(?:^|;)\\s*" + escapedName + "\\*(\\d+)(\\*?)\\s*=\\s*(?:\"([^\"]+)\"|([^;\\s]+))"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let range = NSRange(headerValue.startIndex..<headerValue.endIndex, in: headerValue)
+        let matches = regex.matches(in: headerValue, range: range)
+        guard !matches.isEmpty else { return nil }
+
+        var parts: [(idx: Int, encoded: Bool, value: String)] = []
+        for m in matches {
+            guard let idxR = Range(m.range(at: 1), in: headerValue),
+                  let idx = Int(headerValue[idxR]) else { continue }
+            let isEnc = (Range(m.range(at: 2), in: headerValue).map { !headerValue[$0].isEmpty }) ?? false
+            let val: String
+            if let r3 = Range(m.range(at: 3), in: headerValue) {
+                val = String(headerValue[r3])
+            } else if let r4 = Range(m.range(at: 4), in: headerValue) {
+                val = String(headerValue[r4])
+            } else {
+                continue
+            }
+            parts.append((idx, isEnc, val))
+        }
+        parts.sort { $0.idx < $1.idx }
+        let combined = parts.map { $0.value }.joined()
+        if parts.first?.encoded == true {
+            return decodeRFC2231Value(combined)
+        }
+        return decodeRFC2047(combined).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeRFC2231Value(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " \""))
+        let comps = trimmed.split(separator: "'", maxSplits: 2, omittingEmptySubsequences: false)
+        if comps.count == 3 {
+            let charset = String(comps[0])
+            let encoded = String(comps[2])
+            let data = percentDecodeToData(encoded)
+            let decoded = decodeString(data, charset: charset).trimmingCharacters(in: .whitespacesAndNewlines)
+            return decoded.isEmpty ? nil : decoded
+        }
+        return trimmed.removingPercentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func percentDecodeToData(_ input: String) -> Data {
+        let bytes = Array(input.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25, // '%'
+               i + 2 < bytes.count,
+               let hi = hexVal(bytes[i + 1]),
+               let lo = hexVal(bytes[i + 2]) {
+                out.append((hi << 4) | lo)
+                i += 3
+            } else {
+                out.append(bytes[i])
+                i += 1
+            }
+        }
+        return Data(out)
+    }
+
+    private static func defaultFilename(forMimeType mimeType: String) -> String {
+        switch mimeType {
+        case "application/pdf": return "attachment.pdf"
+        case "text/calendar": return "calendar.ics"
+        case "image/png": return "image.png"
+        case "image/jpeg", "image/jpg": return "image.jpg"
+        case "image/gif": return "image.gif"
+        case "image/webp": return "image.webp"
+        case "message/rfc822": return "message.eml"
+        case "application/zip": return "archive.zip"
+        default: return "attachment.bin"
         }
     }
 

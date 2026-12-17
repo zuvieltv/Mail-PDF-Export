@@ -41,7 +41,9 @@ Download the latest ready-to-use macOS app (`Mail-PDF-Export.zip` + `Mail-PDF-Ex
 - **Destination Folder (`Choose Folder…` / `Cmd+O`):** Set or change your export folder before starting. Saved automatically under `~/Library/Application Support/Mail-PDF-Export/target_folder.txt`.
 - **PDF Export Mode (`PDF export mode` selector or `Workflow → PDF Export Mode`):**
   - **Apple Mail Native Print (default):** Exports via Apple Mail's built-in *Export as PDF…* print engine.
-  - **HTML-to-PDF (clickable links):** Reads the email's full RFC 5322 / MIME source directly from Apple Mail, decodes headers, `text/html` (or auto-linkified `text/plain`), and inline `cid:` images, and renders a paginated A4 vector PDF offline via an isolated, JavaScript-free `WKWebView`. All `<a href="...">` hyperlinks stay clickable, runs fast in the background, and does **not** require Device Control / Accessibility permission.
+  - **HTML-to-PDF (clickable links):** Reads the email's full RFC 5322 / MIME source directly from Apple Mail, decodes headers, `text/html` (or auto-linkified `text/plain`), inline `cid:` images, and file attachments (pure Swift, bypassing Apple Mail's sandbox attachment limit on multi-thousand-email batches), and renders a paginated A4 vector PDF offline via an isolated, JavaScript-free `WKWebView`. All `<a href="...">` hyperlinks stay clickable, automatically retries/falls back on slow or huge IMAP messages, runs fast in the background, and does **not** require Device Control / Accessibility permission.
+- **Skip Inline Signature Images (`cid:`):** Optional toggle (enabled by default in HTML-to-PDF mode) to avoid exporting embedded newsletter/signature icons (`logo.png`, social icons) as separate attachment files when they are already rendered inside the email PDF.
+- **Automatic Error Report:** If any errors occur during a large batch, a concise `export_errors_YYYY-MM-DD_HH-mm-ss.txt` report with each affected email's date and subject is automatically saved in the destination folder.
 - **Integrated PDF OCR (`PDF OCR` selector or `Workflow → PDF OCR`):**
   - **Off** (default)
   - **Mail PDFs & PDF Attachments**

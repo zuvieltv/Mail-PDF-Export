@@ -2,6 +2,17 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [2.9] - 2026-12-17
+
+### Fixed & Improved (Large-Batch Reliability for 6,000+ Emails)
+- **Direct Pure-Swift MIME Attachment Extraction (eliminates `-10000` errors):** In HTML-to-PDF mode, attachments (including RFC 2231 `filename*` and RFC 2047 names) are now decoded and written directly from the already-fetched RFC 5322 / MIME source via native `FileManager` — completely avoiding Apple Mail's per-process sandbox extension exhaustion (`-10000`) after ~1,500+ saved attachments. Undownloaded `.partial.emlx` IMAP parts automatically fall back to Apple Mail via a single staging folder with retry.
+- **Timeout, Retry & Text Fallback (eliminates `-1712` AppleEvent timeouts):** Raw MIME source fetching now uses explicit timeouts with automatic retry (`45s` → `75s`) and falls back gracefully to lightweight Apple Mail text content + headers (`30s`) when huge/uncached MIME sources time out, producing a clean searchable PDF instead of losing the email.
+- **Much Faster Batch Startup & Lookup:** Optimized `fetchSelectedMessages` with O(1) AppleScript list buffering, cached mailbox/account resolution, and lazy attachment inspection (removing upfront per-email MIME scanning that delayed 6,000-email batches by ~14 minutes). Message resolution now uses direct O(1) `message id` lookup before falling back to selection scanning.
+- **Filename Sanitization Hardening (CRLF & Unicode Whitespace):** Fixed a Swift grapheme-cluster edge case where `"\r\n"` in multi-line subjects bypassed `Character`-based sanitization and created literal line breaks in filenames. All line breaks (`CR`, `LF`, `NEL`, `U+2028`, `U+2029`) and Unicode spaces (including `NBSP U+00A0`) are now normalized at the `UnicodeScalar` level.
+- **Optional Inline Signature Image Filtering:** Added a `Skip inline signature images (cid:) as separate attachments` option (enabled by default in HTML-to-PDF mode) so embedded social icons and logos already rendered inside the HTML PDF aren't exported as cluttered duplicate image files.
+- **Detailed Error Logging & Automatic Error Report:** Every error log line now includes the email's date and subject, and whenever errors occur, a concise `export_errors_YYYY-MM-DD_HH-mm-ss.txt` summary is written automatically to the destination folder.
+- **Memory Hygiene:** Added per-email and per-OCR-page `autoreleasepool` scopes and a cached log timestamp formatter for stable memory usage over multi-hour exports.
+
 ## [2.8] - 2026-12-15
 
 ### Added

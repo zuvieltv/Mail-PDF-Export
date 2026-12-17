@@ -4,7 +4,7 @@ import ApplicationServices
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v2.8) — Quick Start Guide & Help
+Mail-PDF-Export (v2.9) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports selected emails from Apple Mail as PDFs together with all original attachments — 100% locally, with zero cloud services and zero network connections.
@@ -217,16 +217,35 @@ enum FileHardening {
         0xFEFF                                  // BOM
     ]
 
+    private static let whitespaceAndBreakScalars: Set<UInt32> = [
+        0x0009, 0x000A, 0x000D, // Tab, LF, CR (handled at scalar level so CRLF never slips through as 1 grapheme)
+        0x0085,                 // Next Line (NEL)
+        0x00A0,                 // Non-Breaking Space (NBSP)
+        0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+        0x2028, 0x2029,         // Unicode Line & Paragraph Separators
+        0x202F, 0x205F, 0x3000  // Narrow NBSP, Medium Math Space, Ideographic Space
+    ]
+
     private static let replaceWithDash: Set<Character> = [
-        "/", "\\", ":", "?", "*", "\"", "<", ">", "|", "\r", "\n", "\t"
+        "/", "\\", ":", "?", "*", "\"", "<", ">", "|"
     ]
 
     static func sanitizeName(_ input: String, maxLength: Int) -> String {
         var filteredScalars = String.UnicodeScalarView()
+        var lastWasSpace = false
         for scalar in input.unicodeScalars {
-            if !forbiddenScalars.contains(scalar.value) {
-                filteredScalars.append(scalar)
+            if forbiddenScalars.contains(scalar.value) {
+                continue
             }
+            if whitespaceAndBreakScalars.contains(scalar.value) || scalar.value == 0x0020 {
+                if !lastWasSpace {
+                    filteredScalars.append(UnicodeScalar(0x0020)!)
+                    lastWasSpace = true
+                }
+                continue
+            }
+            lastWasSpace = false
+            filteredScalars.append(scalar)
         }
         let result = String(filteredScalars).map { ch -> Character in
             replaceWithDash.contains(ch) ? "-" : ch
@@ -349,66 +368,79 @@ final class MailBridge {
         return Int(res.int32Value)
     }
 
-    /// Snapshots metadata of selected messages in Mail (optional maxCount for quick preview)
+    /// Snapshots metadata of selected messages in Mail (O(1) list indexing, cached mailbox lookup, no upfront attachment MIME scan)
     static func fetchSelectedMessages(maxCount: Int? = nil) throws -> [MailItemMeta] {
         let limitVal = maxCount ?? 0
         let src = """
-        tell application "Mail"
-            if (count of message viewers) is 0 then return "ERR_NO_WINDOW"
-            set selMsgs to selected messages of message viewer 1
-            if (count of selMsgs) is 0 then return {}
-            set outList to {}
-            set idx to 0
-            repeat with m in selMsgs
-                set idx to idx + 1
-                if \(limitVal) > 0 and idx > \(limitVal) then exit repeat
-                set mid to 0
-                try
-                    set mid to id of m
-                end try
-                set subj to ""
-                try
-                    set s to subject of m
-                    if s is not missing value then set subj to s as text
-                end try
-                set sndr to ""
-                try
-                    set sr to sender of m
-                    if sr is not missing value then set sndr to sr as text
-                end try
-                set mboxName to ""
-                set acctName to ""
-                try
-                    set mb to mailbox of m
-                    set mboxName to name of mb as text
+        script FastBuf
+            property selList : {}
+            property outList : {}
+        end script
+        with timeout of 600 seconds
+            tell application "Mail"
+                if (count of message viewers) is 0 then return "ERR_NO_WINDOW"
+                set FastBuf's selList to selected messages of message viewer 1
+                set totalCnt to count of FastBuf's selList
+                if totalCnt is 0 then return {}
+                if \(limitVal) > 0 and totalCnt > \(limitVal) then set totalCnt to \(limitVal)
+                set lastMbox to missing value
+                set lastMboxName to ""
+                set lastAcctName to ""
+                repeat with idx from 1 to totalCnt
+                    set m to item idx of FastBuf's selList
+                    set mid to 0
                     try
-                        set acctName to name of account of mb as text
+                        set mid to id of m
                     end try
-                end try
-                set yr to 2026
-                set mo to 1
-                set dy to 1
-                set hh to 0
-                set mn to 0
-                set sc to 0
-                try
-                    set d to date received of m
-                    if d is missing value then set d to current date
-                    set yr to year of d as integer
-                    set mo to month of d as integer
-                    set dy to day of d as integer
-                    set hh to hours of d as integer
-                    set mn to minutes of d as integer
-                    set sc to seconds of d as integer
-                end try
-                set attCnt to 0
-                try
-                    set attCnt to count of mail attachments of m
-                end try
-                set end of outList to {idx, mid, mboxName, acctName, subj, sndr, yr, mo, dy, hh, mn, sc, attCnt}
-            end repeat
-            return outList
-        end tell
+                    set subj to ""
+                    try
+                        set s to subject of m
+                        if s is not missing value then set subj to s as text
+                    end try
+                    set sndr to ""
+                    try
+                        set sr to sender of m
+                        if sr is not missing value then set sndr to sr as text
+                    end try
+                    set mboxName to ""
+                    set acctName to ""
+                    try
+                        set mb to mailbox of m
+                        if mb is lastMbox then
+                            set mboxName to lastMboxName
+                            set acctName to lastAcctName
+                        else
+                            set mboxName to name of mb as text
+                            set acctName to ""
+                            try
+                                set acctName to name of account of mb as text
+                            end try
+                            set lastMbox to mb
+                            set lastMboxName to mboxName
+                            set lastAcctName to acctName
+                        end if
+                    end try
+                    set yr to 2026
+                    set mo to 1
+                    set dy to 1
+                    set hh to 0
+                    set mn to 0
+                    set sc to 0
+                    try
+                        set d to date received of m
+                        if d is missing value then set d to current date
+                        set yr to year of d as integer
+                        set mo to month of d as integer
+                        set dy to day of d as integer
+                        set hh to hours of d as integer
+                        set mn to minutes of d as integer
+                        set sc to seconds of d as integer
+                    end try
+                    set end of FastBuf's outList to {idx, mid, mboxName, acctName, subj, sndr, yr, mo, dy, hh, mn, sc, -1}
+                end repeat
+                return FastBuf's outList
+            end tell
+        end timeout
         """
         let desc = try runAppleScript(src)
         if desc.stringValue == "ERR_NO_WINDOW" {
@@ -421,6 +453,7 @@ final class MailBridge {
 
         let cal = Calendar(identifier: .gregorian)
         var items: [MailItemMeta] = []
+        items.reserveCapacity(count)
         for i in 1...count {
             guard let row = desc.atIndex(i), row.numberOfItems >= 13 else { continue }
             let idx = Int(row.atIndex(1)?.int32Value ?? Int32(i))
@@ -438,7 +471,7 @@ final class MailBridge {
             comps.minute = Int(row.atIndex(11)?.int32Value ?? 0)
             comps.second = Int(row.atIndex(12)?.int32Value ?? 0)
             let dt = cal.date(from: comps) ?? Date()
-            let attCnt = Int(row.atIndex(13)?.int32Value ?? 0)
+            let attCnt = Int(row.atIndex(13)?.int32Value ?? -1)
             items.append(MailItemMeta(
                 index: idx,
                 messageID: mid,
@@ -455,24 +488,42 @@ final class MailBridge {
     }
 
     private static func messageResolverSnippet(for item: MailItemMeta) -> String {
+        // Direct O(1) by-ID mailbox lookup first (avoids re-fetching a 6,000+ item selection array on every email);
+        // falls back to selected messages (with O(1) script-object indexing) for nested/smart mailboxes.
         return """
         set targetMsg to missing value
         tell application "Mail"
-            try
-                set sel to selected messages of message viewer 1
-                if \(item.index) ≤ (count of sel) then
-                    set cand to item \(item.index) of sel
-                    if (id of cand) is \(item.messageID) then set targetMsg to cand
-                end if
-                if targetMsg is missing value then
-                    repeat with cand in sel
-                        if (id of cand) is \(item.messageID) then
-                            set targetMsg to cand
-                            exit repeat
-                        end if
-                    end repeat
-                end if
-            end try
+            if \(item.messageID) > 0 and \(asLiteral(item.mailboxName)) is not "" then
+                try
+                    if \(asLiteral(item.accountName)) is not "" then
+                        set targetMsg to message id \(item.messageID) of mailbox \(asLiteral(item.mailboxName)) of account \(asLiteral(item.accountName))
+                    else
+                        set targetMsg to message id \(item.messageID) of mailbox \(asLiteral(item.mailboxName))
+                    end if
+                end try
+            end if
+            if targetMsg is missing value then
+                script SelBuf
+                    property selList : {}
+                end script
+                try
+                    set SelBuf's selList to selected messages of message viewer 1
+                    set selCount to count of SelBuf's selList
+                    if \(item.index) ≤ selCount then
+                        set cand to item \(item.index) of SelBuf's selList
+                        if (id of cand) is \(item.messageID) then set targetMsg to cand
+                    end if
+                    if targetMsg is missing value then
+                        repeat with k from 1 to selCount
+                            set cand to item k of SelBuf's selList
+                            if (id of cand) is \(item.messageID) then
+                                set targetMsg to cand
+                                exit repeat
+                            end if
+                        end repeat
+                    end if
+                end try
+            end if
             if targetMsg is missing value and \(asLiteral(item.mailboxName)) is not "" then
                 try
                     if \(asLiteral(item.accountName)) is not "" then
@@ -782,12 +833,14 @@ final class MailBridge {
     }
 
     /// Fetches raw RFC 5322 / MIME source of one email directly from Apple Mail (for HTML-to-PDF mode)
-    static func fetchRawMessageSource(item: MailItemMeta) throws -> String {
+    static func fetchRawMessageSource(item: MailItemMeta, timeoutSeconds: Int = 45) throws -> String {
         let src = """
-        \(messageResolverSnippet(for: item))
-        tell application "Mail"
-            return source of targetMsg
-        end tell
+        with timeout of \(timeoutSeconds) seconds
+            \(messageResolverSnippet(for: item))
+            tell application "Mail"
+                return source of targetMsg
+            end tell
+        end timeout
         """
         let desc = try runAppleScript(src)
         guard let raw = desc.stringValue, !raw.isEmpty else {
@@ -796,22 +849,76 @@ final class MailBridge {
         return raw
     }
 
+    /// Fetches raw MIME source with 1 automatic retry (45s → 75s) to ride out uncached IMAP downloads
+    static func fetchRawMessageSourceWithRetry(item: MailItemMeta) throws -> String {
+        do {
+            return try fetchRawMessageSource(item: item, timeoutSeconds: 45)
+        } catch {
+            Thread.sleep(forTimeInterval: 1.5)
+            return try fetchRawMessageSource(item: item, timeoutSeconds: 75)
+        }
+    }
+
+    /// Lightweight fallback when raw MIME source times out (reads only plain text body + headers, no multi-MB attachment payloads)
+    static func fetchLightweightMessageContent(item: MailItemMeta) throws -> (to: String, cc: String, body: String) {
+        let src = """
+        with timeout of 30 seconds
+            \(messageResolverSnippet(for: item))
+            tell application "Mail"
+                set bodyTxt to ""
+                try
+                    set b to content of targetMsg
+                    if b is not missing value then set bodyTxt to b as text
+                end try
+                set toList to {}
+                try
+                    repeat with r in (to recipients of targetMsg)
+                        try
+                            set end of toList to (address of r as text)
+                        end try
+                    end repeat
+                end try
+                set ccList to {}
+                try
+                    repeat with r in (cc recipients of targetMsg)
+                        try
+                            set end of ccList to (address of r as text)
+                        end try
+                    end repeat
+                end try
+                set AppleScript's text item delimiters to ", "
+                set toStr to toList as text
+                set ccStr to ccList as text
+                set AppleScript's text item delimiters to ""
+                return {toStr, ccStr, bodyTxt}
+            end tell
+        end timeout
+        """
+        let desc = try runAppleScript(src)
+        let toStr = desc.atIndex(1)?.stringValue ?? ""
+        let ccStr = desc.atIndex(2)?.stringValue ?? ""
+        let bodyTxt = desc.atIndex(3)?.stringValue ?? ""
+        return (toStr, ccStr, bodyTxt)
+    }
+
     /// Reads attachment names for one email
     static func fetchAttachmentNames(item: MailItemMeta) throws -> [String] {
         let src = """
-        \(messageResolverSnippet(for: item))
-        set namesList to {}
-        tell application "Mail"
-            repeat with att in (mail attachments of targetMsg)
-                set n to ""
-                try
-                    set v to name of att
-                    if v is not missing value then set n to v as text
-                end try
-                set end of namesList to n
-            end repeat
-        end tell
-        return namesList
+        with timeout of 45 seconds
+            \(messageResolverSnippet(for: item))
+            set namesList to {}
+            tell application "Mail"
+                repeat with att in (mail attachments of targetMsg)
+                    set n to ""
+                    try
+                        set v to name of att
+                        if v is not missing value then set n to v as text
+                    end try
+                    set end of namesList to n
+                end repeat
+            end tell
+            return namesList
+        end timeout
         """
         let desc = try runAppleScript(src)
         var names: [String] = []
@@ -827,12 +934,14 @@ final class MailBridge {
     /// Saves a single attachment (1-based index) to exact POSIX path
     static func saveAttachment(item: MailItemMeta, attachmentIndex: Int, destinationPosix: String) throws {
         let src = """
-        \(messageResolverSnippet(for: item))
-        tell application "Mail"
-            set att to item \(attachmentIndex) of (mail attachments of targetMsg)
-            save att in (POSIX file \(asLiteral(destinationPosix)))
-        end tell
-        return "OK"
+        with timeout of 60 seconds
+            \(messageResolverSnippet(for: item))
+            tell application "Mail"
+                set att to item \(attachmentIndex) of (mail attachments of targetMsg)
+                save att in (POSIX file \(asLiteral(destinationPosix)))
+            end tell
+            return "OK"
+        end timeout
         """
         _ = try runAppleScript(src)
     }
@@ -923,9 +1032,11 @@ final class MainController: NSObject, NSWindowDelegate {
     private let subfolderPopup = NSPopUpButton()
     private let pdfModePopup = NSPopUpButton()
     private let ocrModePopup = NSPopUpButton()
+    private let skipInlineImagesCheckbox = NSButton(checkboxWithTitle: "Skip inline signature images (cid:) as separate attachments", target: nil, action: nil)
     weak var subfolderMenuRef: NSMenu?
     weak var pdfModeMenuRef: NSMenu?
     weak var ocrModeMenuRef: NSMenu?
+    weak var skipInlineMenuRef: NSMenuItem?
 
     private let selectedCountLabel = NSTextField(labelWithString: "Selected emails in Apple Mail: –")
     private let refreshCountButton = NSButton(title: "Refresh", target: nil, action: nil)
@@ -954,12 +1065,18 @@ final class MainController: NSObject, NSWindowDelegate {
     private var targetFolderURL: URL?
     private var namingConfig: NamingConfig
     private var pollTimer: Timer?
+    private let logDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm:ss"
+        return df
+    }()
+    private let logFormatterLock = NSLock()
 
     override init() {
         // NSPanel with .nonactivatingPanel: clicking Pause/Stop during export
         // never steals keyboard focus from Apple Mail's active Save dialog.
         window = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 670, height: 660),
+            contentRect: NSRect(x: 0, y: 0, width: 670, height: 685),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -967,7 +1084,7 @@ final class MainController: NSObject, NSWindowDelegate {
         namingConfig = NamingConfigStore.load()
         super.init()
         window.title = "Mail-PDF-Export"
-        window.minSize = NSSize(width: 600, height: 590)
+        window.minSize = NSSize(width: 600, height: 615)
         window.hidesOnDeactivate = false
         window.becomesKeyOnlyIfNeeded = true
         window.center()
@@ -1007,7 +1124,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 2.8  •  Apple Mail & HTML-to-PDF Export with Optional Native OCR (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 2.9  •  Apple Mail & HTML-to-PDF Export with Direct MIME Attachments & Native OCR (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -1134,7 +1251,11 @@ final class MainController: NSObject, NSWindowDelegate {
         ocrModeRow.alignment = .centerY
         ocrModeRow.spacing = 8
 
-        let configStack = NSStackView(views: [folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, divider3, pdfModeRow, ocrModeRow])
+        skipInlineImagesCheckbox.target = self
+        skipInlineImagesCheckbox.action = #selector(skipInlineImagesToggled)
+        skipInlineImagesCheckbox.font = NSFont.systemFont(ofSize: 12)
+
+        let configStack = NSStackView(views: [folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
         configStack.orientation = .vertical
         configStack.alignment = .leading
         configStack.spacing = 6
@@ -1343,6 +1464,9 @@ final class MainController: NSObject, NSWindowDelegate {
                 }
             }
         }
+        skipInlineImagesCheckbox.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
+        skipInlineImagesCheckbox.isEnabled = !readIsExporting() && namingConfig.exportOptions.pdfMode == .htmlToPdf
+        skipInlineMenuRef?.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
         updatePermissionUI()
     }
 
@@ -1359,6 +1483,7 @@ final class MainController: NSObject, NSWindowDelegate {
         subfolderPopup.isEnabled = !running
         pdfModePopup.isEnabled = !running
         ocrModePopup.isEnabled = !running
+        skipInlineImagesCheckbox.isEnabled = !running && namingConfig.exportOptions.pdfMode == .htmlToPdf
         refreshCountButton.isEnabled = !running
         if !running {
             pauseButton.isEnabled = false
@@ -1377,9 +1502,10 @@ final class MainController: NSObject, NSWindowDelegate {
     }
 
     private func appendLog(_ message: String) {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        let line = "[\(df.string(from: Date()))] \(message)\n"
+        logFormatterLock.lock()
+        let ts = logDateFormatter.string(from: Date())
+        logFormatterLock.unlock()
+        let line = "[\(ts)] \(message)\n"
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.logTextView.textStorage?.append(NSAttributedString(
@@ -1434,23 +1560,21 @@ final class MainController: NSObject, NSWindowDelegate {
                         ),
                         fileExtension: ".pdf"
                     ))
-                    if m.attachmentCount > 0 {
-                        let attNames = (try? MailBridge.fetchAttachmentNames(item: m)) ?? []
-                        for (aIdx, rawAtt) in attNames.prefix(2).enumerated() {
-                            let fullClean = FileHardening.sanitizeName(rawAtt, maxLength: 240)
-                            let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
-                            let stem = FileHardening.sanitizeName(rawStem, maxLength: 60)
-                            samples.append(NamingPreviewSample(
-                                sourceLabel: "Mail \(seq) • Attachment \(aIdx + 1) (\(rawAtt))",
-                                context: NamingContext(
-                                    date: m.receivedDate, subject: m.subject,
-                                    senderName: m.senderName, senderEmail: m.senderEmail,
-                                    mailboxName: m.mailboxName, isAttachment: true,
-                                    itemIndex: aIdx + 1, sequenceNumber: seq, attachmentStem: stem.isEmpty ? "attachment" : stem
-                                ),
-                                fileExtension: ext
-                            ))
-                        }
+                    let attNames = (try? MailBridge.fetchAttachmentNames(item: m)) ?? []
+                    for (aIdx, rawAtt) in attNames.prefix(2).enumerated() {
+                        let fullClean = FileHardening.sanitizeName(rawAtt, maxLength: 240)
+                        let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
+                        let stem = FileHardening.sanitizeName(rawStem, maxLength: 60)
+                        samples.append(NamingPreviewSample(
+                            sourceLabel: "Mail \(seq) • Attachment \(aIdx + 1) (\(rawAtt))",
+                            context: NamingContext(
+                                date: m.receivedDate, subject: m.subject,
+                                senderName: m.senderName, senderEmail: m.senderEmail,
+                                mailboxName: m.mailboxName, isAttachment: true,
+                                itemIndex: aIdx + 1, sequenceNumber: seq, attachmentStem: stem.isEmpty ? "attachment" : stem
+                            ),
+                            fileExtension: ext
+                        ))
                     }
                 }
                 completion(samples)
@@ -1526,6 +1650,22 @@ final class MainController: NSObject, NSWindowDelegate {
         NamingConfigStore.save(namingConfig)
         updateNamingUI()
         appendLog("PDF OCR: \(namingConfig.exportOptions.ocrMode.displayName)")
+    }
+
+    @objc func skipInlineImagesToggled() {
+        guard !readIsExporting() else { return }
+        namingConfig.exportOptions.skipInlineImages = (skipInlineImagesCheckbox.state == .on)
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Skip inline signature images (cid:): \(namingConfig.exportOptions.skipInlineImages ? "On" : "Off")")
+    }
+
+    @objc func toggleSkipInlineImagesFromMenu() {
+        guard !readIsExporting() else { return }
+        namingConfig.exportOptions.skipInlineImages.toggle()
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Skip inline signature images (cid:): \(namingConfig.exportOptions.skipInlineImages ? "On" : "Off")")
     }
 
     @objc func openNamingEditor() {
@@ -1714,8 +1854,90 @@ final class MainController: NSObject, NSWindowDelegate {
     private func runExportWorker(destURL: URL, namingConfig: NamingConfig, clipboardBackup: PasteboardSnapshot) {
         var stats = ExportStats()
         var abortedByUser = false
+        var errorRecords: [String] = []
+
+        let shortDateFmt = DateFormatter()
+        shortDateFmt.dateFormat = "yyyy-MM-dd"
+
+        func mailTag(_ num: Int, _ item: MailItemMeta) -> String {
+            let ds = shortDateFmt.string(from: item.receivedDate)
+            let subj = item.subject.isEmpty ? "(no subject)" : String(item.subject.prefix(60))
+            return "email \(num) | \(ds) | \(subj)"
+        }
+
+        func recordError(_ message: String) {
+            stats.errCount += 1
+            errorRecords.append(message)
+            appendLog(message)
+        }
+
+        func runOCROnPDF(url: URL, relPath: String, contextLabel: String) {
+            DispatchQueue.main.async {
+                self.statusLabel.stringValue = "Running OCR on \(url.lastPathComponent)…"
+            }
+            do {
+                let ocrRes = try PDFOCREngine.embedSearchableOCR(in: url)
+                if ocrRes.modifiedFile {
+                    stats.ocrCount += 1
+                    appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relPath)")
+                }
+            } catch {
+                appendLog("OCR warning (\(contextLabel)): \(error.localizedDescription)")
+            }
+        }
+
+        func saveAttachmentViaMailWithStaging(item: MailItemMeta, attachmentIndex: Int, finalURL: URL) throws {
+            let needsMove = finalURL.deletingLastPathComponent().standardizedFileURL != destURL.standardizedFileURL
+            let stageURL: URL = needsMove
+                ? destURL.appendingPathComponent(".mpe_stage_\(UUID().uuidString)\(finalURL.pathExtension.isEmpty ? "" : "." + finalURL.pathExtension)")
+                : finalURL
+            defer {
+                if needsMove && FileManager.default.fileExists(atPath: stageURL.path) {
+                    try? FileManager.default.removeItem(at: stageURL)
+                }
+            }
+
+            var lastErr: Error?
+            for attempt in 1...2 {
+                do {
+                    try MailBridge.saveAttachment(item: item, attachmentIndex: attachmentIndex, destinationPosix: stageURL.path)
+                    if needsMove {
+                        try FileManager.default.moveItem(at: stageURL, to: finalURL)
+                    }
+                    return
+                } catch {
+                    lastErr = error
+                    if attempt == 1 {
+                        if needsMove && FileManager.default.fileExists(atPath: stageURL.path) {
+                            try? FileManager.default.removeItem(at: stageURL)
+                        }
+                        Thread.sleep(forTimeInterval: 0.8)
+                    }
+                }
+            }
+            if let err = lastErr {
+                throw err
+            }
+        }
 
         defer {
+            var errorReportPath: String?
+            if !errorRecords.isEmpty {
+                let tsFmt = DateFormatter()
+                tsFmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+                let reportName = "export_errors_\(tsFmt.string(from: Date())).txt"
+                let reportURL = destURL.appendingPathComponent(reportName)
+                let header = """
+                Mail-PDF-Export Error Report (\(tsFmt.string(from: Date())))
+                Processed: \(stats.processed) of \(stats.total) | PDFs: \(stats.okPdf) | Attachments: \(stats.okAttach) | OCR: \(stats.ocrCount) | Errors: \(stats.errCount)
+                --------------------------------------------------------------------------------
+                """
+                let reportBody = header + "\n" + errorRecords.joined(separator: "\n") + "\n"
+                if (try? reportBody.write(to: reportURL, atomically: true, encoding: .utf8)) != nil {
+                    errorReportPath = reportName
+                }
+            }
+
             DispatchQueue.main.sync {
                 clipboardBackup.restore()
             }
@@ -1730,6 +1952,9 @@ final class MainController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async {
                 self.window.level = .normal
                 self.updateButtonStates()
+                if let reportName = errorReportPath {
+                    self.appendLog("Saved error report: \(reportName)")
+                }
                 if wasCancelled || abortedByUser {
                     self.statusLabel.stringValue = "Export stopped early (\(stats.processed) of \(stats.total) emails processed)."
                     self.appendLog("Stopped early: \(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors.")
@@ -1773,6 +1998,10 @@ final class MainController: NSObject, NSWindowDelegate {
             self.progressLabel.stringValue = "Processed: 0 of \(stats.total)"
         }
 
+        let pdfMode = namingConfig.exportOptions.pdfMode
+        let ocrMode = namingConfig.exportOptions.ocrMode
+        let skipInline = namingConfig.exportOptions.skipInlineImages
+
         for (offset, item) in messages.enumerated() {
             let mailNum = offset + 1
 
@@ -1804,145 +2033,143 @@ final class MainController: NSObject, NSWindowDelegate {
                 Thread.sleep(forTimeInterval: 0.15)
             }
 
-            let displaySubject = item.subject.isEmpty ? "(no subject)" : item.subject
-            DispatchQueue.main.async {
-                self.statusLabel.stringValue = "Exporting email \(mailNum) of \(stats.total): \(displaySubject)"
-            }
-
-            // Resolve optional date-based subfolder for this email (e.g. 2026/12/KW51/)
-            let subComponents = namingConfig.subfolders.relativeComponents(for: item.receivedDate)
-            var mailDestURL = destURL
-            for comp in subComponents {
-                mailDestURL = mailDestURL.appendingPathComponent(comp, isDirectory: true)
-            }
-            let relSubPrefix = subComponents.isEmpty ? "" : subComponents.joined(separator: "/") + "/"
-
-            // Path-containment guard + create subfolder(s) cleanly via native FileManager (zero shell)
-            if !subComponents.isEmpty {
-                let baseStd = destURL.standardizedFileURL.path
-                let targetStd = mailDestURL.standardizedFileURL.path
-                guard targetStd == baseStd || targetStd.hasPrefix(baseStd + "/") else {
-                    stats.errCount += 1
-                    appendLog("Security error (email \(mailNum)): invalid subfolder path.")
-                    continue
+            autoreleasepool {
+                let displaySubject = item.subject.isEmpty ? "(no subject)" : item.subject
+                DispatchQueue.main.async {
+                    self.statusLabel.stringValue = "Exporting email \(mailNum) of \(stats.total): \(displaySubject)"
                 }
-                do {
-                    try FileManager.default.createDirectory(at: mailDestURL, withIntermediateDirectories: true)
-                } catch {
-                    stats.errCount += 1
-                    appendLog("Subfolder error (email \(mailNum)): \(error.localizedDescription)")
-                    continue
+
+                // Resolve optional date-based subfolder for this email (e.g. 2026/12/KW51/)
+                let subComponents = namingConfig.subfolders.relativeComponents(for: item.receivedDate)
+                var mailDestURL = destURL
+                for comp in subComponents {
+                    mailDestURL = mailDestURL.appendingPathComponent(comp, isDirectory: true)
                 }
-            }
+                let relSubPrefix = subComponents.isEmpty ? "" : subComponents.joined(separator: "/") + "/"
 
-            // Compute Mail PDF stem via Transnomino-style NamingEngine
-            let mailCtx = NamingContext(
-                date: item.receivedDate,
-                subject: item.subject,
-                senderName: item.senderName,
-                senderEmail: item.senderEmail,
-                mailboxName: item.mailboxName,
-                isAttachment: false,
-                itemIndex: 0,
-                sequenceNumber: mailNum,
-                attachmentStem: ""
-            )
-            let rawMailStem = NamingEngine.renderStem(config: namingConfig, context: mailCtx)
-            let collSuffix = FileHardening.collisionSuffix(in: mailDestURL, mailStem: rawMailStem)
-            let pdfFileName = "\(rawMailStem)\(collSuffix).pdf"
-            let pdfURL = mailDestURL.appendingPathComponent(pdfFileName)
+                // Path-containment guard + create subfolder(s) cleanly via native FileManager (zero shell)
+                if !subComponents.isEmpty {
+                    let baseStd = destURL.standardizedFileURL.path
+                    let targetStd = mailDestURL.standardizedFileURL.path
+                    guard targetStd == baseStd || targetStd.hasPrefix(baseStd + "/") else {
+                        recordError("Security error (\(mailTag(mailNum, item))): invalid subfolder path.")
+                        return
+                    }
+                    do {
+                        try FileManager.default.createDirectory(at: mailDestURL, withIntermediateDirectories: true)
+                    } catch {
+                        recordError("Subfolder error (\(mailTag(mailNum, item))): \(error.localizedDescription)")
+                        return
+                    }
+                }
 
-            let pdfMode = namingConfig.exportOptions.pdfMode
-            let ocrMode = namingConfig.exportOptions.ocrMode
-            var exportedURLs: [URL] = []
+                // Compute Mail PDF stem via Transnomino-style NamingEngine
+                let mailCtx = NamingContext(
+                    date: item.receivedDate,
+                    subject: item.subject,
+                    senderName: item.senderName,
+                    senderEmail: item.senderEmail,
+                    mailboxName: item.mailboxName,
+                    isAttachment: false,
+                    itemIndex: 0,
+                    sequenceNumber: mailNum,
+                    attachmentStem: ""
+                )
+                let rawMailStem = NamingEngine.renderStem(config: namingConfig, context: mailCtx)
+                let collSuffix = FileHardening.collisionSuffix(in: mailDestURL, mailStem: rawMailStem)
+                let pdfFileName = "\(rawMailStem)\(collSuffix).pdf"
+                let pdfURL = mailDestURL.appendingPathComponent(pdfFileName)
 
-            // 1) Export Mail itself as PDF (HTML-to-PDF or Apple Mail Native Print)
-            if pdfMode == .htmlToPdf {
-                do {
-                    let rawSource = try MailBridge.fetchRawMessageSource(item: item)
+                var exportedURLs: [URL] = []
+                var parsedMIME: ParsedEmailDocument? = nil
+
+                // 1) Export Mail itself as PDF (HTML-to-PDF or Apple Mail Native Print)
+                if pdfMode == .htmlToPdf {
                     let fallbackSender = item.senderEmail.isEmpty ? item.senderName : "\(item.senderName) <\(item.senderEmail)>"
-                    let parsed = MIMEParser.parse(
-                        rawSource: rawSource,
-                        fallbackSubject: item.subject,
-                        fallbackSender: fallbackSender,
-                        fallbackDate: item.receivedDate
-                    )
-                    try HTMLToPDFExporter.renderHTMLToPDF(html: parsed.htmlBody, destinationURL: pdfURL)
-                    stats.okPdf += 1
-                    exportedURLs.append(pdfURL)
-                    appendLog("Saved PDF (HTML): \(relSubPrefix)\(pdfFileName)")
+                    do {
+                        let rawSource = try MailBridge.fetchRawMessageSourceWithRetry(item: item)
+                        let parsed = MIMEParser.parse(
+                            rawSource: rawSource,
+                            fallbackSubject: item.subject,
+                            fallbackSender: fallbackSender,
+                            fallbackDate: item.receivedDate
+                        )
+                        parsedMIME = parsed
+                        try HTMLToPDFExporter.renderHTMLToPDF(html: parsed.htmlBody, destinationURL: pdfURL)
+                        stats.okPdf += 1
+                        exportedURLs.append(pdfURL)
+                        appendLog("Saved PDF (HTML): \(relSubPrefix)\(pdfFileName)")
 
-                    if ocrMode.appliesToMail {
-                        DispatchQueue.main.async {
-                            self.statusLabel.stringValue = "Running OCR on \(pdfFileName)…"
+                        if ocrMode.appliesToMail {
+                            runOCROnPDF(url: pdfURL, relPath: "\(relSubPrefix)\(pdfFileName)", contextLabel: mailTag(mailNum, item))
                         }
+                    } catch let primaryErr {
+                        // Fallback: read lightweight text content + headers (avoids AppleEvent timeouts on huge MIME sources)
                         do {
-                            let ocrRes = try PDFOCREngine.embedSearchableOCR(in: pdfURL)
-                            if ocrRes.modifiedFile {
-                                stats.ocrCount += 1
-                                appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relSubPrefix)\(pdfFileName)")
+                            let light = try MailBridge.fetchLightweightMessageContent(item: item)
+                            let fallbackDoc = MIMEParser.buildFallbackDocument(
+                                subject: item.subject,
+                                from: fallbackSender,
+                                to: light.to,
+                                cc: light.cc,
+                                date: item.receivedDate,
+                                plainBody: light.body,
+                                notice: "Rendered from Apple Mail text content (raw MIME source timed out or was unavailable)."
+                            )
+                            try HTMLToPDFExporter.renderHTMLToPDF(html: fallbackDoc.htmlBody, destinationURL: pdfURL)
+                            stats.okPdf += 1
+                            exportedURLs.append(pdfURL)
+                            appendLog("Saved PDF (Text fallback): \(relSubPrefix)\(pdfFileName)")
+
+                            if ocrMode.appliesToMail {
+                                runOCROnPDF(url: pdfURL, relPath: "\(relSubPrefix)\(pdfFileName)", contextLabel: mailTag(mailNum, item))
                             }
                         } catch {
-                            appendLog("OCR warning (email \(mailNum)): \(error.localizedDescription)")
+                            recordError("HTML-to-PDF error (\(mailTag(mailNum, item))): \(primaryErr.localizedDescription)")
                         }
                     }
-                } catch {
-                    stats.errCount += 1
-                    appendLog("HTML-to-PDF error (email \(mailNum)): \(error.localizedDescription)")
+                } else {
+                    // Always export Mail PDF into the stable root destURL first, then atomically move
+                    // into mailDestURL when date subfolders are enabled.
+                    let stagingPdfURL: URL = subComponents.isEmpty
+                        ? pdfURL
+                        : FileHardening.uniqueFileURL(in: destURL, stem: "\(rawMailStem)\(collSuffix)", ext: ".pdf")
+
+                    do {
+                        try MailBridge.exportEmailPDF(
+                            item: item,
+                            targetDirPosix: destURL.path,
+                            pdfFileName: stagingPdfURL.lastPathComponent,
+                            pdfFullPath: stagingPdfURL.path
+                        )
+                        if stagingPdfURL.standardizedFileURL != pdfURL.standardizedFileURL {
+                            try FileManager.default.moveItem(at: stagingPdfURL, to: pdfURL)
+                        }
+                        stats.okPdf += 1
+                        exportedURLs.append(pdfURL)
+                        appendLog("Saved PDF: \(relSubPrefix)\(pdfFileName)")
+
+                        if ocrMode.appliesToMail {
+                            runOCROnPDF(url: pdfURL, relPath: "\(relSubPrefix)\(pdfFileName)", contextLabel: mailTag(mailNum, item))
+                        }
+                    } catch {
+                        if stagingPdfURL.standardizedFileURL != pdfURL.standardizedFileURL,
+                           FileManager.default.fileExists(atPath: stagingPdfURL.path) {
+                            try? FileManager.default.moveItem(at: stagingPdfURL, to: pdfURL)
+                        }
+                        recordError("PDF error (\(mailTag(mailNum, item))): \(error.localizedDescription)")
+                    }
                 }
-            } else {
-                // Always export Mail PDF into the stable root destURL first, then atomically move
-                // into mailDestURL when date subfolders are enabled.
-                let stagingPdfURL: URL = subComponents.isEmpty
-                    ? pdfURL
-                    : FileHardening.uniqueFileURL(in: destURL, stem: "\(rawMailStem)\(collSuffix)", ext: ".pdf")
 
-                do {
-                    try MailBridge.exportEmailPDF(
-                        item: item,
-                        targetDirPosix: destURL.path,
-                        pdfFileName: stagingPdfURL.lastPathComponent,
-                        pdfFullPath: stagingPdfURL.path
-                    )
-                    if stagingPdfURL.standardizedFileURL != pdfURL.standardizedFileURL {
-                        try FileManager.default.moveItem(at: stagingPdfURL, to: pdfURL)
-                    }
-                    stats.okPdf += 1
-                    exportedURLs.append(pdfURL)
-                    appendLog("Saved PDF: \(relSubPrefix)\(pdfFileName)")
+                // 2) Save attachments using NamingEngine (same subfolder & group collision suffix)
+                if let parsed = parsedMIME {
+                    // Pure-Swift direct MIME attachment extraction: zero Apple Mail sandbox IPC (-10000 impossible!)
+                    let candidateAtts = parsed.attachments.filter { !(skipInline && $0.isInlineCID) }
+                    var mailFallbackNames: [String]? = nil
 
-                    if ocrMode.appliesToMail {
-                        DispatchQueue.main.async {
-                            self.statusLabel.stringValue = "Running OCR on \(pdfFileName)…"
-                        }
-                        do {
-                            let ocrRes = try PDFOCREngine.embedSearchableOCR(in: pdfURL)
-                            if ocrRes.modifiedFile {
-                                stats.ocrCount += 1
-                                appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relSubPrefix)\(pdfFileName)")
-                            }
-                        } catch {
-                            appendLog("OCR warning (email \(mailNum)): \(error.localizedDescription)")
-                        }
-                    }
-                } catch {
-                    if stagingPdfURL.standardizedFileURL != pdfURL.standardizedFileURL,
-                       FileManager.default.fileExists(atPath: stagingPdfURL.path) {
-                        try? FileManager.default.moveItem(at: stagingPdfURL, to: pdfURL)
-                    }
-                    stats.errCount += 1
-                    appendLog("PDF error (email \(mailNum)): \(error.localizedDescription)")
-                }
-            }
-
-            // 2) Save all attachments using NamingEngine (same subfolder & group collision suffix)
-            if item.attachmentCount > 0 {
-                do {
-                    let attNames = try MailBridge.fetchAttachmentNames(item: item)
-                    for (attOffset, rawName) in attNames.enumerated() {
+                    for (attOffset, mimeAtt) in candidateAtts.enumerated() {
                         let attIdx = attOffset + 1
-                        // Sanitize WITHOUT truncating first so long attachment names never lose their extension (.pdf, .ics, etc.)
-                        let fullClean = FileHardening.sanitizeName(rawName, maxLength: 240)
+                        let fullClean = FileHardening.sanitizeName(mimeAtt.filename, maxLength: 240)
                         let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
                         var origStem = FileHardening.sanitizeName(rawStem, maxLength: namingConfig.attachmentMaxLength)
                         if origStem.isEmpty { origStem = "attachment" }
@@ -1960,44 +2187,91 @@ final class MainController: NSObject, NSWindowDelegate {
                         )
                         let renderedAttStem = NamingEngine.renderStem(config: namingConfig, context: attCtx) + collSuffix
                         let attURL = FileHardening.uniqueFileURL(in: mailDestURL, stem: renderedAttStem, ext: ext)
-                        do {
-                            try MailBridge.saveAttachment(
-                                item: item,
-                                attachmentIndex: attIdx,
-                                destinationPosix: attURL.path
-                            )
-                            stats.okAttach += 1
-                            exportedURLs.append(attURL)
-                            appendLog("Saved attachment: \(relSubPrefix)\(attURL.lastPathComponent)")
 
-                            if ocrMode.appliesToAttachments && attURL.pathExtension.lowercased() == "pdf" {
-                                DispatchQueue.main.async {
-                                    self.statusLabel.stringValue = "Running OCR on \(attURL.lastPathComponent)…"
+                        if !mimeAtt.isLikelyPartial && !mimeAtt.data.isEmpty {
+                            do {
+                                try mimeAtt.data.write(to: attURL, options: .atomic)
+                                stats.okAttach += 1
+                                exportedURLs.append(attURL)
+                                appendLog("Saved attachment: \(relSubPrefix)\(attURL.lastPathComponent)")
+
+                                if ocrMode.appliesToAttachments && attURL.pathExtension.lowercased() == "pdf" {
+                                    runOCROnPDF(url: attURL, relPath: "\(relSubPrefix)\(attURL.lastPathComponent)", contextLabel: "attachment \(attIdx) | \(mailTag(mailNum, item))")
                                 }
-                                do {
-                                    let ocrRes = try PDFOCREngine.embedSearchableOCR(in: attURL)
-                                    if ocrRes.modifiedFile {
-                                        stats.ocrCount += 1
-                                        appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relSubPrefix)\(attURL.lastPathComponent)")
-                                    }
-                                } catch {
-                                    appendLog("OCR warning (attachment \(attIdx)): \(error.localizedDescription)")
-                                }
+                            } catch {
+                                recordError("Attachment \(attIdx) write error (\(mailTag(mailNum, item))): \(error.localizedDescription)")
                             }
-                        } catch {
-                            stats.errCount += 1
-                            appendLog("Attachment \(attIdx) error (email \(mailNum)): \(error.localizedDescription)")
+                        } else {
+                            // Undownloaded .partial.emlx IMAP attachment — fall back to Apple Mail for this attachment only
+                            do {
+                                if mailFallbackNames == nil {
+                                    mailFallbackNames = try MailBridge.fetchAttachmentNames(item: item)
+                                }
+                                let mailNames = mailFallbackNames ?? []
+                                let matchedIdx = mailNames.firstIndex(where: { $0.caseInsensitiveCompare(mimeAtt.filename) == .orderedSame })
+                                    .map { $0 + 1 } ?? (attIdx <= mailNames.count ? attIdx : nil)
+                                guard let resolvedIdx = matchedIdx else {
+                                    throw MailBridgeError.scriptError("Partial attachment '\(mimeAtt.filename)' not found in Apple Mail.")
+                                }
+                                try saveAttachmentViaMailWithStaging(item: item, attachmentIndex: resolvedIdx, finalURL: attURL)
+                                stats.okAttach += 1
+                                exportedURLs.append(attURL)
+                                appendLog("Saved attachment (Mail fallback): \(relSubPrefix)\(attURL.lastPathComponent)")
+
+                                if ocrMode.appliesToAttachments && attURL.pathExtension.lowercased() == "pdf" {
+                                    runOCROnPDF(url: attURL, relPath: "\(relSubPrefix)\(attURL.lastPathComponent)", contextLabel: "attachment \(attIdx) | \(mailTag(mailNum, item))")
+                                }
+                            } catch {
+                                recordError("Attachment \(attIdx) error (\(mailTag(mailNum, item))): \(error.localizedDescription)")
+                            }
                         }
                     }
-                } catch {
-                    stats.errCount += 1
-                    appendLog("Error reading attachments (email \(mailNum)): \(error.localizedDescription)")
-                }
-            }
+                } else {
+                    // Native Print mode or text-fallback mode: save attachments via Apple Mail with single staging folder + retry
+                    do {
+                        let attNames = try MailBridge.fetchAttachmentNames(item: item)
+                        for (attOffset, rawName) in attNames.enumerated() {
+                            let attIdx = attOffset + 1
+                            let fullClean = FileHardening.sanitizeName(rawName, maxLength: 240)
+                            let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
+                            var origStem = FileHardening.sanitizeName(rawStem, maxLength: namingConfig.attachmentMaxLength)
+                            if origStem.isEmpty { origStem = "attachment" }
 
-            // 3) Apply unified email received date/time to Mail PDF + all attachments (zero shell)
-            if !exportedURLs.isEmpty {
-                FileHardening.applyTimestamp(item.receivedDate, to: exportedURLs)
+                            let attCtx = NamingContext(
+                                date: item.receivedDate,
+                                subject: item.subject,
+                                senderName: item.senderName,
+                                senderEmail: item.senderEmail,
+                                mailboxName: item.mailboxName,
+                                isAttachment: true,
+                                itemIndex: attIdx,
+                                sequenceNumber: mailNum,
+                                attachmentStem: origStem
+                            )
+                            let renderedAttStem = NamingEngine.renderStem(config: namingConfig, context: attCtx) + collSuffix
+                            let attURL = FileHardening.uniqueFileURL(in: mailDestURL, stem: renderedAttStem, ext: ext)
+                            do {
+                                try saveAttachmentViaMailWithStaging(item: item, attachmentIndex: attIdx, finalURL: attURL)
+                                stats.okAttach += 1
+                                exportedURLs.append(attURL)
+                                appendLog("Saved attachment: \(relSubPrefix)\(attURL.lastPathComponent)")
+
+                                if ocrMode.appliesToAttachments && attURL.pathExtension.lowercased() == "pdf" {
+                                    runOCROnPDF(url: attURL, relPath: "\(relSubPrefix)\(attURL.lastPathComponent)", contextLabel: "attachment \(attIdx) | \(mailTag(mailNum, item))")
+                                }
+                            } catch {
+                                recordError("Attachment \(attIdx) error (\(mailTag(mailNum, item))): \(error.localizedDescription)")
+                            }
+                        }
+                    } catch {
+                        recordError("Error reading attachments (\(mailTag(mailNum, item))): \(error.localizedDescription)")
+                    }
+                }
+
+                // 3) Apply unified email received date/time to Mail PDF + all attachments (zero shell)
+                if !exportedURLs.isEmpty {
+                    FileHardening.applyTimestamp(item.receivedDate, to: exportedURLs)
+                }
             }
 
             stats.processed = mailNum
@@ -2008,7 +2282,7 @@ final class MainController: NSObject, NSWindowDelegate {
                 self.statsLabel.stringValue = "PDFs: \(snap.okPdf)   •   Attachments: \(snap.okAttach)   •   OCR: \(snap.ocrCount)   •   Errors: \(snap.errCount)"
             }
 
-            if mailNum < stats.total {
+            if pdfMode == .appleMailNative && mailNum < stats.total {
                 Thread.sleep(forTimeInterval: 0.1)
             }
         }
@@ -2109,6 +2383,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ocrMenuItem.submenu = ocrMenu
         controller.ocrModeMenuRef = ocrMenu
         flowMenu.addItem(ocrMenuItem)
+
+        let skipInlineItem = NSMenuItem(
+            title: "Skip Inline Signature Images (cid:)",
+            action: #selector(MainController.toggleSkipInlineImagesFromMenu),
+            keyEquivalent: ""
+        )
+        skipInlineItem.target = controller
+        skipInlineItem.state = savedCfg.exportOptions.skipInlineImages ? .on : .off
+        controller.skipInlineMenuRef = skipInlineItem
+        flowMenu.addItem(skipInlineItem)
 
         flowMenu.addItem(NSMenuItem.separator())
 

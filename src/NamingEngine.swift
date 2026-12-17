@@ -514,7 +514,13 @@ enum NamingEngine {
 
         case .replaceSpaces:
             let repl = rule.replaceText.isEmpty ? "_" : rule.replaceText
-            s = s.replacingOccurrences(of: " ", with: repl)
+            let normalizedSpaces = s.unicodeScalars.map { scalar -> String in
+                if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    return repl
+                }
+                return String(scalar)
+            }.joined()
+            s = normalizedSpaces
         }
         return s
     }

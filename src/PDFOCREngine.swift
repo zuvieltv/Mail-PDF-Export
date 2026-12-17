@@ -34,30 +34,32 @@ enum PDFOCREngine {
         var totalNewLines = 0
 
         for i in 0..<pageCount {
-            guard let pdfPage = pdfDoc.page(at: i),
-                  let cgPage = cgDoc.page(at: i + 1) else { continue }
+            autoreleasepool {
+                guard let pdfPage = pdfDoc.page(at: i),
+                      let cgPage = cgDoc.page(at: i + 1) else { return }
 
-            let existingTextNorm = normalizeForCompare(pdfPage.string ?? "")
-            guard let pageImage = renderPageToImage(cgPage: cgPage) else { continue }
+                let existingTextNorm = normalizeForCompare(pdfPage.string ?? "")
+                guard let pageImage = renderPageToImage(cgPage: cgPage) else { return }
 
-            let recognized = recognizeText(in: pageImage)
-            if recognized.isEmpty { continue }
+                let recognized = recognizeText(in: pageImage)
+                if recognized.isEmpty { return }
 
-            // Deduplicate against already embedded selectable text so normal text pages
-            // keep clean single-layer selection while scanned images & image-only pages get full OCR
-            var newLines: [OCRLine] = []
-            for line in recognized {
-                let norm = normalizeForCompare(line.text)
-                if norm.isEmpty { continue }
-                if existingTextNorm.count >= 20 && existingTextNorm.contains(norm) {
-                    continue
+                // Deduplicate against already embedded selectable text so normal text pages
+                // keep clean single-layer selection while scanned images & image-only pages get full OCR
+                var newLines: [OCRLine] = []
+                for line in recognized {
+                    let norm = normalizeForCompare(line.text)
+                    if norm.isEmpty { continue }
+                    if existingTextNorm.count >= 20 && existingTextNorm.contains(norm) {
+                        continue
+                    }
+                    newLines.append(line)
                 }
-                newLines.append(line)
-            }
 
-            if !newLines.isEmpty {
-                pageNewLines[i] = newLines
-                totalNewLines += newLines.count
+                if !newLines.isEmpty {
+                    pageNewLines[i] = newLines
+                    totalNewLines += newLines.count
+                }
             }
         }
 

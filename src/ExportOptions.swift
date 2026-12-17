@@ -41,6 +41,24 @@ enum PDFOCRMode: String, Codable, CaseIterable {
 struct ExportOptionsConfig: Codable, Equatable {
     var pdfMode: PDFExportMode = .appleMailNative
     var ocrMode: PDFOCRMode = .off
+    var skipInlineImages: Bool = true
 
-    static let defaultOptions = ExportOptionsConfig(pdfMode: .appleMailNative, ocrMode: .off)
+    static let defaultOptions = ExportOptionsConfig(pdfMode: .appleMailNative, ocrMode: .off, skipInlineImages: true)
+
+    enum CodingKeys: String, CodingKey {
+        case pdfMode, ocrMode, skipInlineImages
+    }
+
+    init(pdfMode: PDFExportMode = .appleMailNative, ocrMode: PDFOCRMode = .off, skipInlineImages: Bool = true) {
+        self.pdfMode = pdfMode
+        self.ocrMode = ocrMode
+        self.skipInlineImages = skipInlineImages
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pdfMode = (try? c.decode(PDFExportMode.self, forKey: .pdfMode)) ?? .appleMailNative
+        ocrMode = (try? c.decode(PDFOCRMode.self, forKey: .ocrMode)) ?? .off
+        skipInlineImages = (try? c.decode(Bool.self, forKey: .skipInlineImages)) ?? true
+    }
 }
