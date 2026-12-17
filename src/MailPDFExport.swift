@@ -1,24 +1,29 @@
 import Cocoa
 import ApplicationServices
+import UniformTypeIdentifiers
 
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v2.9.2) — Quick Start Guide & Help
+Mail-PDF-Export (v3.0) — Quick Start Guide & Help
 
 OVERVIEW
-Mail-PDF-Export exports selected emails from Apple Mail as PDFs together with all original attachments — 100% locally, with zero cloud services and zero network connections.
+Mail-PDF-Export exports emails and attachments as searchable, organized PDFs from:
+• Apple Mail (currently selected emails)
+• Folders with .eml / .emlx files (Microsoft Outlook Drag & Drop, Thunderbird, etc.)
+• Microsoft Outlook for Mac Archives (.olm) — native Pure-Swift ZIP/ZIP64 reader
+
+100% locally, with zero cloud services, zero third-party dependencies, and zero network connections.
 
 QUICK START
-1. Open Apple Mail and select one or more emails you want to export.
-2. Open Mail-PDF-Export.
-   • The app automatically shows how many emails are currently selected in Apple Mail.
-3. Choose your destination folder via "Choose Folder…" (Cmd+O).
-   • The folder is remembered automatically for all future exports.
-4. Optional: Configure "File Naming…", "Date subfolders", "PDF export mode", and "PDF OCR".
-   • All changes take effect immediately without restarting the app.
-5. Click "Start Export" (Cmd+R).
-   • All selected emails and attachments are exported automatically without per-email confirmation dialogs.
+1. Choose your "Mail source":
+   • Apple Mail: Select one or more emails in Apple Mail.
+   • Folder with .eml / .emlx files: Drag emails out of Outlook (New or Legacy) or Thunderbird into a folder, then click "Choose Source…".
+   • Outlook for Mac Archive (.olm): In Outlook for Mac choose File → Export to create a .olm archive, then select it via "Choose Source…".
+2. Choose your destination folder via "Choose Folder…" (Cmd+O).
+   • Folders & archive paths are remembered automatically.
+3. Optional: Configure "File Naming…", "Date subfolders", "PDF export mode", "PDF OCR", and "Skip inline signature images (cid:)".
+4. Click "Start Export" (Cmd+R).
 
 PDF EXPORT MODES & INTEGRATED OCR (EXPORT OPTIONS)
 • PDF Export Mode (Main Window or "Workflow → PDF Export Mode"):
@@ -173,34 +178,65 @@ enum ConfigStore {
         configDirURL.appendingPathComponent("target_folder.txt", isDirectory: false)
     }
 
-    static func loadTargetFolder() -> URL? {
-        guard let raw = try? String(contentsOf: configFileURL, encoding: .utf8) else {
-            return nil
+    private static func sourceFileURL(for mode: MailSourceMode) -> URL? {
+        switch mode {
+        case .appleMail: return nil
+        case .emlFolder: return configDirURL.appendingPathComponent("eml_source_path.txt", isDirectory: false)
+        case .olmArchive: return configDirURL.appendingPathComponent("olm_source_path.txt", isDirectory: false)
         }
+    }
+
+    private static func validateStoredPath(_ raw: String, expectDirectory: Bool) -> URL? {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, cleaned.hasPrefix("/"), !cleaned.contains("\0") else { return nil }
-        let candidate = URL(fileURLWithPath: cleaned, isDirectory: true).standardizedFileURL
+        let candidate = URL(fileURLWithPath: cleaned, isDirectory: expectDirectory).standardizedFileURL
         guard !candidate.pathComponents.contains("..") else { return nil }
         let stdPath = candidate.path
         let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
         let allowedRoot = (stdPath == homePath || stdPath.hasPrefix(homePath + "/") || stdPath.hasPrefix("/Volumes/"))
         guard allowedRoot else { return nil }
-        if let vals = try? candidate.resourceValues(forKeys: [.isDirectoryKey]), vals.isDirectory == true {
-            return candidate
+        guard let vals = try? candidate.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey]) else { return nil }
+        if expectDirectory {
+            return vals.isDirectory == true ? candidate : nil
+        } else {
+            return vals.isRegularFile == true ? candidate : nil
         }
-        return nil
+    }
+
+    static func loadTargetFolder() -> URL? {
+        guard let raw = try? String(contentsOf: configFileURL, encoding: .utf8) else {
+            return nil
+        }
+        return validateStoredPath(raw, expectDirectory: true)
     }
 
     static func saveTargetFolder(_ url: URL) {
+        persistPath(url.path, to: configFileURL, trailingSlash: true)
+    }
+
+    static func loadSourcePath(for mode: MailSourceMode) -> URL? {
+        guard let cfgURL = sourceFileURL(for: mode),
+              let raw = try? String(contentsOf: cfgURL, encoding: .utf8) else {
+            return nil
+        }
+        return validateStoredPath(raw, expectDirectory: mode == .emlFolder)
+    }
+
+    static func saveSourcePath(_ url: URL, for mode: MailSourceMode) {
+        guard let cfgURL = sourceFileURL(for: mode) else { return }
+        persistPath(url.path, to: cfgURL, trailingSlash: mode == .emlFolder)
+    }
+
+    private static func persistPath(_ rawPath: String, to fileURL: URL, trailingSlash: Bool) {
         let fm = FileManager.default
         let dir = configDirURL
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-            var path = url.path
-            if !path.hasSuffix("/") { path += "/" }
-            try path.write(to: configFileURL, atomically: true, encoding: .utf8)
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configFileURL.path)
+            var path = rawPath
+            if trailingSlash && !path.hasSuffix("/") { path += "/" }
+            try path.write(to: fileURL, atomically: true, encoding: .utf8)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         } catch {
             // Silently ignore non-fatal config persistence error
         }
@@ -1012,6 +1048,10 @@ final class MainController: NSObject, NSWindowDelegate {
     // UI Elements
     private let permStatusLabel = NSTextField(labelWithString: "")
     private let permOpenButton = NSButton(title: "Open Settings", target: nil, action: nil)
+    private let sourceModePopup = NSPopUpButton()
+    private let sourcePathLabel = NSTextField(labelWithString: "")
+    private let chooseSourceButton = NSButton(title: "Choose Source…", target: nil, action: nil)
+    private var sourcePathRowRef: NSStackView?
     private let folderValueLabel = NSTextField(labelWithString: "")
     private let chooseFolderButton = NSButton(title: "Choose Folder…", target: nil, action: nil)
     private let openFinderButton = NSButton(title: "Open in Finder", target: nil, action: nil)
@@ -1022,6 +1062,7 @@ final class MainController: NSObject, NSWindowDelegate {
     private let pdfModePopup = NSPopUpButton()
     private let ocrModePopup = NSPopUpButton()
     private let skipInlineImagesCheckbox = NSButton(checkboxWithTitle: "Skip inline signature images (cid:) as separate attachments", target: nil, action: nil)
+    weak var sourceModeMenuRef: NSMenu?
     weak var subfolderMenuRef: NSMenu?
     weak var pdfModeMenuRef: NSMenu?
     weak var ocrModeMenuRef: NSMenu?
@@ -1052,6 +1093,8 @@ final class MainController: NSObject, NSWindowDelegate {
     private var isCancelled = false
 
     private var targetFolderURL: URL?
+    private var emlSourceURL: URL?
+    private var olmSourceURL: URL?
     private var namingConfig: NamingConfig
     private var pollTimer: Timer?
     private let logDateFormatter: DateFormatter = {
@@ -1061,11 +1104,19 @@ final class MainController: NSObject, NSWindowDelegate {
     }()
     private let logFormatterLock = NSLock()
 
+    private var activeLocalSourceURL: URL? {
+        switch namingConfig.exportOptions.sourceMode {
+        case .appleMail: return nil
+        case .emlFolder: return emlSourceURL
+        case .olmArchive: return olmSourceURL
+        }
+    }
+
     override init() {
         // NSPanel with .nonactivatingPanel: clicking Pause/Stop during export
         // never steals keyboard focus from Apple Mail's active Save dialog.
         window = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 670, height: 685),
+            contentRect: NSRect(x: 0, y: 0, width: 690, height: 735),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -1073,25 +1124,28 @@ final class MainController: NSObject, NSWindowDelegate {
         namingConfig = NamingConfigStore.load()
         super.init()
         window.title = "Mail-PDF-Export"
-        window.minSize = NSSize(width: 600, height: 615)
+        window.minSize = NSSize(width: 620, height: 650)
         window.hidesOnDeactivate = false
         window.becomesKeyOnlyIfNeeded = true
         window.center()
         window.delegate = self
 
         targetFolderURL = ConfigStore.loadTargetFolder()
+        emlSourceURL = ConfigStore.loadSourcePath(for: .emlFolder)
+        olmSourceURL = ConfigStore.loadSourcePath(for: .olmArchive)
         buildUI()
+        updateSourceUI()
         updateFolderUI()
         updateNamingUI()
         updatePermissionUI()
         updateButtonStates()
         refreshSelectionCount()
 
-        // Gentle 3-second polling while idle so selected-mail count & permission state stay live
+        // Gentle 3-second polling while idle for Apple Mail selection count & permission state
         pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.updatePermissionUI()
-            if !self.readIsExporting() {
+            if !self.readIsExporting() && self.namingConfig.exportOptions.sourceMode == .appleMail {
                 self.refreshSelectionCount()
             }
         }
@@ -1113,7 +1167,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 2.9.2  •  Apple Mail & HTML-to-PDF Export with Direct MIME Attachments & Native OCR (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 3.0  •  Apple Mail, Outlook (.olm) & .eml PDF Export with Direct MIME & Native OCR (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -1144,7 +1198,39 @@ final class MainController: NSObject, NSWindowDelegate {
 
         let permBox = makeCard(title: nil, content: permRow)
 
-        // Destination Folder + File Naming Card
+        // Mail Source + Destination Folder + File Naming Card
+        let sourceTitle = NSTextField(labelWithString: "Mail source:")
+        sourceTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        sourceTitle.widthAnchor.constraint(equalToConstant: 108).isActive = true
+
+        for mode in MailSourceMode.allCases {
+            sourceModePopup.addItem(withTitle: mode.displayName)
+        }
+        sourceModePopup.target = self
+        sourceModePopup.action = #selector(sourceModePopupChanged)
+
+        let sourceModeRow = NSStackView(views: [sourceTitle, sourceModePopup])
+        sourceModeRow.orientation = .horizontal
+        sourceModeRow.alignment = .centerY
+        sourceModeRow.spacing = 8
+
+        sourcePathLabel.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
+        sourcePathLabel.lineBreakMode = .byTruncatingMiddle
+        sourcePathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        chooseSourceButton.target = self
+        chooseSourceButton.action = #selector(chooseSource)
+        chooseSourceButton.bezelStyle = .rounded
+
+        let sourcePathRow = NSStackView(views: [sourcePathLabel, chooseSourceButton])
+        sourcePathRow.orientation = .horizontal
+        sourcePathRow.alignment = .centerY
+        sourcePathRow.spacing = 10
+        sourcePathRowRef = sourcePathRow
+
+        let divider0 = NSBox()
+        divider0.boxType = .separator
+
         let folderTitle = NSTextField(labelWithString: "Destination folder for PDFs & attachments:")
         folderTitle.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
 
@@ -1244,10 +1330,13 @@ final class MainController: NSObject, NSWindowDelegate {
         skipInlineImagesCheckbox.action = #selector(skipInlineImagesToggled)
         skipInlineImagesCheckbox.font = NSFont.systemFont(ofSize: 12)
 
-        let configStack = NSStackView(views: [folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
+        let configStack = NSStackView(views: [sourceModeRow, sourcePathRow, divider0, folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
         configStack.orientation = .vertical
         configStack.alignment = .leading
         configStack.spacing = 6
+        sourceModeRow.widthAnchor.constraint(equalTo: configStack.widthAnchor).isActive = true
+        sourcePathRow.widthAnchor.constraint(equalTo: configStack.widthAnchor).isActive = true
+        divider0.widthAnchor.constraint(equalTo: configStack.widthAnchor).isActive = true
         folderRow.widthAnchor.constraint(equalTo: configStack.widthAnchor).isActive = true
         divider.widthAnchor.constraint(equalTo: configStack.widthAnchor).isActive = true
         namingRow.widthAnchor.constraint(equalTo: configStack.widthAnchor).isActive = true
@@ -1398,6 +1487,12 @@ final class MainController: NSObject, NSWindowDelegate {
     // MARK: - UI Updaters
 
     private func updatePermissionUI() {
+        if namingConfig.exportOptions.sourceMode.isLocalFileSource {
+            permStatusLabel.stringValue = "● Local file import mode (no Apple Mail or Device Control permission required)"
+            permStatusLabel.textColor = .systemGreen
+            permOpenButton.isHidden = true
+            return
+        }
         if namingConfig.exportOptions.pdfMode == .htmlToPdf {
             permStatusLabel.stringValue = "● HTML-to-PDF mode active (no Device Control permission required)"
             permStatusLabel.textColor = .systemGreen
@@ -1413,6 +1508,39 @@ final class MainController: NSObject, NSWindowDelegate {
             permStatusLabel.stringValue = "● Permission Required: Enable Device Control and Data Access"
             permStatusLabel.textColor = .systemOrange
             permOpenButton.isHidden = false
+        }
+    }
+
+    private func updateSourceUI() {
+        let mode = namingConfig.exportOptions.sourceMode
+        if let srcIdx = MailSourceMode.allCases.firstIndex(of: mode) {
+            sourceModePopup.selectItem(at: srcIdx)
+            if let menu = sourceModeMenuRef {
+                for (idx, item) in menu.items.enumerated() {
+                    item.state = (idx == srcIdx) ? .on : .off
+                }
+            }
+        }
+        let isLocal = mode.isLocalFileSource
+        sourcePathRowRef?.isHidden = !isLocal
+        if mode == .emlFolder {
+            chooseSourceButton.title = "Choose .eml Folder…"
+            if let url = emlSourceURL {
+                sourcePathLabel.stringValue = url.path
+                sourcePathLabel.textColor = .labelColor
+            } else {
+                sourcePathLabel.stringValue = "No .eml / .emlx folder selected yet"
+                sourcePathLabel.textColor = .secondaryLabelColor
+            }
+        } else if mode == .olmArchive {
+            chooseSourceButton.title = "Choose .olm Archive…"
+            if let url = olmSourceURL {
+                sourcePathLabel.stringValue = url.path
+                sourcePathLabel.textColor = .labelColor
+            } else {
+                sourcePathLabel.stringValue = "No Outlook .olm archive selected yet"
+                sourcePathLabel.textColor = .secondaryLabelColor
+            }
         }
     }
 
@@ -1437,7 +1565,9 @@ final class MainController: NSObject, NSWindowDelegate {
                 item.state = (idx == presetIdx) ? .on : .off
             }
         }
-        if let pdfIdx = PDFExportMode.allCases.firstIndex(of: namingConfig.exportOptions.pdfMode) {
+        let isLocal = namingConfig.exportOptions.sourceMode.isLocalFileSource
+        let effectivePDFMode: PDFExportMode = isLocal ? .htmlToPdf : namingConfig.exportOptions.pdfMode
+        if let pdfIdx = PDFExportMode.allCases.firstIndex(of: effectivePDFMode) {
             pdfModePopup.selectItem(at: pdfIdx)
             if let menu = pdfModeMenuRef {
                 for (idx, item) in menu.items.enumerated() {
@@ -1454,8 +1584,11 @@ final class MainController: NSObject, NSWindowDelegate {
             }
         }
         skipInlineImagesCheckbox.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
-        skipInlineImagesCheckbox.isEnabled = !readIsExporting() && namingConfig.exportOptions.pdfMode == .htmlToPdf
+        let running = readIsExporting()
+        pdfModePopup.isEnabled = !running && !isLocal
+        skipInlineImagesCheckbox.isEnabled = !running && (isLocal || namingConfig.exportOptions.pdfMode == .htmlToPdf)
         skipInlineMenuRef?.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
+        updateSourceUI()
         updatePermissionUI()
     }
 
@@ -1466,13 +1599,16 @@ final class MainController: NSObject, NSWindowDelegate {
         let pausedNow = isActuallyPaused
         stateLock.unlock()
 
+        let isLocal = namingConfig.exportOptions.sourceMode.isLocalFileSource
         startButton.isEnabled = !running
+        sourceModePopup.isEnabled = !running
+        chooseSourceButton.isEnabled = !running
         chooseFolderButton.isEnabled = !running
         namingButton.isEnabled = !running
         subfolderPopup.isEnabled = !running
-        pdfModePopup.isEnabled = !running
+        pdfModePopup.isEnabled = !running && !isLocal
         ocrModePopup.isEnabled = !running
-        skipInlineImagesCheckbox.isEnabled = !running && namingConfig.exportOptions.pdfMode == .htmlToPdf
+        skipInlineImagesCheckbox.isEnabled = !running && (isLocal || namingConfig.exportOptions.pdfMode == .htmlToPdf)
         refreshCountButton.isEnabled = !running
         if !running {
             pauseButton.isEnabled = false
@@ -1509,36 +1645,77 @@ final class MainController: NSObject, NSWindowDelegate {
     }
 
     private func refreshSelectionCount() {
+        let mode = namingConfig.exportOptions.sourceMode
+        let localURL = activeLocalSourceURL
         workerQueue.async { [weak self] in
             guard let self = self, !self.readIsExporting() else { return }
-            do {
-                let count = try MailBridge.fetchSelectionCount()
-                DispatchQueue.main.async {
-                    if count < 0 {
-                        self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: Apple Mail not open"
-                    } else {
-                        self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: \(count)"
+            switch mode {
+            case .appleMail:
+                do {
+                    let count = try MailBridge.fetchSelectionCount()
+                    DispatchQueue.main.async {
+                        if count < 0 {
+                            self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: Apple Mail not open"
+                        } else {
+                            self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: \(count)"
+                        }
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: (Access pending)"
                     }
                 }
-            } catch {
+
+            case .emlFolder:
+                guard let folderURL = localURL else {
+                    DispatchQueue.main.async {
+                        self.selectedCountLabel.stringValue = "Emails in .eml folder: (No folder selected)"
+                    }
+                    return
+                }
+                let files = EMLFolderImporter.discoverEmailFiles(in: folderURL)
                 DispatchQueue.main.async {
-                    self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: (Access pending)"
+                    self.selectedCountLabel.stringValue = "Emails in .eml folder: \(files.count)"
+                }
+
+            case .olmArchive:
+                guard let archiveURL = localURL else {
+                    DispatchQueue.main.async {
+                        self.selectedCountLabel.stringValue = "Emails in Outlook .olm archive: (No archive selected)"
+                    }
+                    return
+                }
+                do {
+                    let importer = try OLMArchiveImporter(archiveURL: archiveURL)
+                    let cnt = importer.messageEntries.count
+                    DispatchQueue.main.async {
+                        self.selectedCountLabel.stringValue = "Emails in Outlook .olm archive: \(cnt)"
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.selectedCountLabel.stringValue = "Emails in Outlook .olm archive: (Invalid archive)"
+                    }
                 }
             }
         }
     }
 
     private func fetchLivePreviewSamples(completion: @escaping ([NamingPreviewSample]) -> Void) {
+        let mode = namingConfig.exportOptions.sourceMode
+        let localURL = activeLocalSourceURL
+        let skipInline = namingConfig.exportOptions.skipInlineImages
+
         workerQueue.async { [weak self] in
             guard let self = self, !self.readIsExporting() else {
                 completion([])
                 return
             }
-            do {
-                let msgs = try MailBridge.fetchSelectedMessages(maxCount: 3)
+
+            func buildSamples(from loaded: [LoadedLocalEmail]) -> [NamingPreviewSample] {
                 var samples: [NamingPreviewSample] = []
-                for (idx, m) in msgs.enumerated() {
+                for (idx, entry) in loaded.enumerated() {
                     let seq = idx + 1
+                    let m = entry.meta
                     samples.append(NamingPreviewSample(
                         sourceLabel: "Mail \(seq) (PDF)",
                         context: NamingContext(
@@ -1549,13 +1726,13 @@ final class MainController: NSObject, NSWindowDelegate {
                         ),
                         fileExtension: ".pdf"
                     ))
-                    let attNames = (try? MailBridge.fetchAttachmentNames(item: m)) ?? []
-                    for (aIdx, rawAtt) in attNames.prefix(2).enumerated() {
-                        let fullClean = FileHardening.sanitizeName(rawAtt, maxLength: 240)
+                    let visibleAtts = entry.document.attachments.filter { !(skipInline && $0.isInlineCID) }
+                    for (aIdx, att) in visibleAtts.prefix(2).enumerated() {
+                        let fullClean = FileHardening.sanitizeName(att.filename, maxLength: 240)
                         let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
                         let stem = FileHardening.sanitizeName(rawStem, maxLength: 60)
                         samples.append(NamingPreviewSample(
-                            sourceLabel: "Mail \(seq) • Attachment \(aIdx + 1) (\(rawAtt))",
+                            sourceLabel: "Mail \(seq) • Attachment \(aIdx + 1) (\(att.filename))",
                             context: NamingContext(
                                 date: m.receivedDate, subject: m.subject,
                                 senderName: m.senderName, senderEmail: m.senderEmail,
@@ -1566,7 +1743,67 @@ final class MainController: NSObject, NSWindowDelegate {
                         ))
                     }
                 }
-                completion(samples)
+                return samples
+            }
+
+            do {
+                switch mode {
+                case .appleMail:
+                    let msgs = try MailBridge.fetchSelectedMessages(maxCount: 3)
+                    var samples: [NamingPreviewSample] = []
+                    for (idx, m) in msgs.enumerated() {
+                        let seq = idx + 1
+                        samples.append(NamingPreviewSample(
+                            sourceLabel: "Mail \(seq) (PDF)",
+                            context: NamingContext(
+                                date: m.receivedDate, subject: m.subject,
+                                senderName: m.senderName, senderEmail: m.senderEmail,
+                                mailboxName: m.mailboxName, isAttachment: false,
+                                itemIndex: 0, sequenceNumber: seq, attachmentStem: ""
+                            ),
+                            fileExtension: ".pdf"
+                        ))
+                        let attNames = (try? MailBridge.fetchAttachmentNames(item: m)) ?? []
+                        for (aIdx, rawAtt) in attNames.prefix(2).enumerated() {
+                            let fullClean = FileHardening.sanitizeName(rawAtt, maxLength: 240)
+                            let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
+                            let stem = FileHardening.sanitizeName(rawStem, maxLength: 60)
+                            samples.append(NamingPreviewSample(
+                                sourceLabel: "Mail \(seq) • Attachment \(aIdx + 1) (\(rawAtt))",
+                                context: NamingContext(
+                                    date: m.receivedDate, subject: m.subject,
+                                    senderName: m.senderName, senderEmail: m.senderEmail,
+                                    mailboxName: m.mailboxName, isAttachment: true,
+                                    itemIndex: aIdx + 1, sequenceNumber: seq, attachmentStem: stem.isEmpty ? "attachment" : stem
+                                ),
+                                fileExtension: ext
+                            ))
+                        }
+                    }
+                    completion(samples)
+
+                case .emlFolder:
+                    guard let folderURL = localURL else { completion([]); return }
+                    let files = EMLFolderImporter.discoverEmailFiles(in: folderURL).prefix(3)
+                    var loaded: [LoadedLocalEmail] = []
+                    for (i, f) in files.enumerated() {
+                        if let item = try? EMLFolderImporter.loadEmail(from: f, rootFolderURL: folderURL, index: i + 1) {
+                            loaded.append(item)
+                        }
+                    }
+                    completion(buildSamples(from: loaded))
+
+                case .olmArchive:
+                    guard let archiveURL = localURL else { completion([]); return }
+                    let importer = try OLMArchiveImporter(archiveURL: archiveURL)
+                    var loaded: [LoadedLocalEmail] = []
+                    for i in 0..<min(3, importer.messageEntries.count) {
+                        if let item = try? importer.loadEmail(at: i) {
+                            loaded.append(item)
+                        }
+                    }
+                    completion(buildSamples(from: loaded))
+                }
             } catch {
                 completion([])
             }
@@ -1584,6 +1821,67 @@ final class MainController: NSObject, NSWindowDelegate {
         }
         readmeController?.showWindow(nil)
         readmeController?.window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc func sourceModePopupChanged() {
+        guard !readIsExporting() else { return }
+        applySourceMode(at: sourceModePopup.indexOfSelectedItem)
+    }
+
+    @objc func selectSourceModeFromMenu(_ sender: NSMenuItem) {
+        guard !readIsExporting() else { return }
+        applySourceMode(at: sender.tag)
+    }
+
+    private func applySourceMode(at index: Int) {
+        guard index >= 0 && index < MailSourceMode.allCases.count else { return }
+        namingConfig.exportOptions.sourceMode = MailSourceMode.allCases[index]
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Mail source: \(namingConfig.exportOptions.sourceMode.displayName)")
+        refreshSelectionCount()
+    }
+
+    @objc func chooseSource() {
+        guard !readIsExporting() else { return }
+        let mode = namingConfig.exportOptions.sourceMode
+        guard mode.isLocalFileSource else { return }
+
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+
+        if mode == .emlFolder {
+            panel.title = "Choose Folder Containing .eml / .emlx Files"
+            panel.prompt = "Select Folder"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.directoryURL = emlSourceURL ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        } else {
+            panel.title = "Choose Microsoft Outlook for Mac Archive (.olm)"
+            panel.prompt = "Select Archive"
+            panel.canChooseDirectories = false
+            panel.canChooseFiles = true
+            var types: [UTType] = [.zip]
+            if let olmType = UTType(filenameExtension: "olm") {
+                types.insert(olmType, at: 0)
+            }
+            panel.allowedContentTypes = types
+            panel.directoryURL = olmSourceURL?.deletingLastPathComponent() ?? FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        }
+
+        if panel.runModal() == .OK, let selected = panel.url {
+            if mode == .emlFolder {
+                emlSourceURL = selected
+            } else {
+                olmSourceURL = selected
+            }
+            ConfigStore.saveSourcePath(selected, for: mode)
+            updateSourceUI()
+            appendLog("Mail source selected: \(selected.path)")
+            refreshSelectionCount()
+        }
     }
 
     @objc func subfolderPopupChanged() {
@@ -1782,9 +2080,11 @@ final class MainController: NSObject, NSWindowDelegate {
     @objc func startExport() {
         guard !readIsExporting() else { return }
 
+        let sourceMode = namingConfig.exportOptions.sourceMode
+
         // 1) Check Accessibility / Device Control permission (only required for Apple Mail Native Print mode)
         updatePermissionUI()
-        if namingConfig.exportOptions.pdfMode == .appleMailNative && !AXIsProcessTrusted() {
+        if sourceMode == .appleMail && namingConfig.exportOptions.pdfMode == .appleMailNative && !AXIsProcessTrusted() {
             NSApp.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.alertStyle = .warning
@@ -1805,6 +2105,16 @@ final class MainController: NSObject, NSWindowDelegate {
             return
         }
 
+        // 1b) Ensure local source folder / .olm archive is selected when using local file source
+        var selectedLocalSourceURL: URL? = nil
+        if sourceMode.isLocalFileSource {
+            if activeLocalSourceURL == nil {
+                chooseSource()
+            }
+            guard let localURL = activeLocalSourceURL else { return }
+            selectedLocalSourceURL = localURL
+        }
+
         // 2) Ensure destination folder is selected
         if targetFolderURL == nil {
             chooseFolder()
@@ -1823,18 +2133,328 @@ final class MainController: NSObject, NSWindowDelegate {
         stateLock.unlock()
 
         updateButtonStates()
-        window.level = (activeNaming.exportOptions.pdfMode == .appleMailNative) ? .floating : .normal
-        statusLabel.stringValue = "Reading selected emails from Apple Mail…"
+        window.level = (sourceMode == .appleMail && activeNaming.exportOptions.pdfMode == .appleMailNative) ? .floating : .normal
+        statusLabel.stringValue = sourceMode.isLocalFileSource
+            ? "Scanning \(sourceMode == .olmArchive ? "Outlook .olm archive" : ".eml folder")…"
+            : "Reading selected emails from Apple Mail…"
         progressLabel.stringValue = "Processed: 0 of ?"
         progressBar.doubleValue = 0
         statsLabel.stringValue = "PDFs: 0   •   Attachments: 0   •   OCR: 0   •   Errors: 0"
-        appendLog("Export started [\(activeNaming.exportOptions.pdfMode.displayName) | OCR: \(activeNaming.exportOptions.ocrMode.displayName)] → \(destURL.path)")
+        let modeDesc = sourceMode.isLocalFileSource ? "HTML-to-PDF (clickable links)" : activeNaming.exportOptions.pdfMode.displayName
+        appendLog("Export started [\(sourceMode.displayName) | \(modeDesc) | OCR: \(activeNaming.exportOptions.ocrMode.displayName)] → \(destURL.path)")
 
         let clipboardBackup = PasteboardSnapshot.capture()
 
-        workerQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.runExportWorker(destURL: destURL, namingConfig: activeNaming, clipboardBackup: clipboardBackup)
+        if let localURL = selectedLocalSourceURL {
+            workerQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.runLocalSourceExportWorker(
+                    sourceMode: sourceMode,
+                    sourceURL: localURL,
+                    destURL: destURL,
+                    namingConfig: activeNaming,
+                    clipboardBackup: clipboardBackup
+                )
+            }
+        } else {
+            workerQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.runExportWorker(destURL: destURL, namingConfig: activeNaming, clipboardBackup: clipboardBackup)
+            }
+        }
+    }
+
+    // MARK: - Background Export Worker (Local .eml Folder & Outlook .olm Archive)
+
+    private func runLocalSourceExportWorker(
+        sourceMode: MailSourceMode,
+        sourceURL: URL,
+        destURL: URL,
+        namingConfig: NamingConfig,
+        clipboardBackup: PasteboardSnapshot
+    ) {
+        var stats = ExportStats()
+        var abortedByUser = false
+        var errorRecords: [String] = []
+
+        let shortDateFmt = DateFormatter()
+        shortDateFmt.dateFormat = "yyyy-MM-dd"
+
+        func recordError(_ message: String) {
+            stats.errCount += 1
+            errorRecords.append(message)
+            appendLog(message)
+        }
+
+        func runOCROnPDF(url: URL, relPath: String, contextLabel: String) {
+            DispatchQueue.main.async {
+                self.statusLabel.stringValue = "Running OCR on \(url.lastPathComponent)…"
+            }
+            do {
+                let ocrRes = try PDFOCREngine.embedSearchableOCR(in: url)
+                if ocrRes.modifiedFile {
+                    stats.ocrCount += 1
+                    appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relPath)")
+                }
+            } catch {
+                appendLog("OCR warning (\(contextLabel)): \(error.localizedDescription)")
+            }
+        }
+
+        defer {
+            var errorReportPath: String?
+            if !errorRecords.isEmpty {
+                let tsFmt = DateFormatter()
+                tsFmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+                let reportName = "export_errors_\(tsFmt.string(from: Date())).txt"
+                let reportURL = destURL.appendingPathComponent(reportName)
+                let header = """
+                Mail-PDF-Export Error Report (\(tsFmt.string(from: Date())))
+                Source: \(sourceMode.displayName) (\(sourceURL.path))
+                Processed: \(stats.processed) of \(stats.total) | PDFs: \(stats.okPdf) | Attachments: \(stats.okAttach) | OCR: \(stats.ocrCount) | Errors: \(stats.errCount)
+                --------------------------------------------------------------------------------
+                """
+                let reportBody = header + "\n" + errorRecords.joined(separator: "\n") + "\n"
+                if (try? reportBody.write(to: reportURL, atomically: true, encoding: .utf8)) != nil {
+                    errorReportPath = reportName
+                }
+            }
+
+            DispatchQueue.main.sync {
+                clipboardBackup.restore()
+            }
+            stateLock.lock()
+            isExporting = false
+            pauseRequested = false
+            isActuallyPaused = false
+            let wasCancelled = isCancelled
+            isCancelled = false
+            stateLock.unlock()
+
+            DispatchQueue.main.async {
+                self.window.level = .normal
+                self.updateButtonStates()
+                if let reportName = errorReportPath {
+                    self.appendLog("Saved error report: \(reportName)")
+                }
+                if wasCancelled || abortedByUser {
+                    self.statusLabel.stringValue = "Export stopped early (\(stats.processed) of \(stats.total) emails processed)."
+                    self.appendLog("Stopped early: \(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors.")
+                } else if stats.total > 0 {
+                    self.statusLabel.stringValue = "Export complete (\(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors)."
+                    self.appendLog("Export complete: \(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors.")
+                }
+                self.refreshSelectionCount()
+                NSApp.activate(ignoringOtherApps: true)
+                self.window.makeKeyAndOrderFront(nil)
+            }
+        }
+
+        // Open source (.eml folder or Outlook .olm archive)
+        var emlFiles: [URL] = []
+        var olmImporter: OLMArchiveImporter? = nil
+        let totalCount: Int
+
+        if sourceMode == .emlFolder {
+            emlFiles = EMLFolderImporter.discoverEmailFiles(in: sourceURL)
+            totalCount = emlFiles.count
+        } else {
+            do {
+                let imp = try OLMArchiveImporter(archiveURL: sourceURL)
+                olmImporter = imp
+                totalCount = imp.messageEntries.count
+            } catch {
+                DispatchQueue.main.async {
+                    self.statusLabel.stringValue = "Error opening .olm archive: \(error.localizedDescription)"
+                    self.appendLog("Error opening Outlook .olm archive: \(error.localizedDescription)")
+                }
+                return
+            }
+        }
+
+        if totalCount == 0 {
+            DispatchQueue.main.async {
+                self.progressLabel.stringValue = "Processed: 0 of 0"
+                self.statusLabel.stringValue = "No emails found in selected source."
+                self.appendLog("Stopped: No emails found in \(sourceURL.path).")
+            }
+            return
+        }
+
+        stats.total = totalCount
+        DispatchQueue.main.async {
+            self.selectedCountLabel.stringValue = (sourceMode == .olmArchive)
+                ? "Emails in Outlook .olm archive: \(totalCount)"
+                : "Emails in .eml folder: \(totalCount)"
+            self.progressBar.maxValue = Double(totalCount)
+            self.progressBar.doubleValue = 0
+            self.progressLabel.stringValue = "Processed: 0 of \(totalCount)"
+        }
+
+        let ocrMode = namingConfig.exportOptions.ocrMode
+        let skipInline = namingConfig.exportOptions.skipInlineImages
+        let sourceTag = (sourceMode == .olmArchive) ? "OLM" : "EML"
+
+        for offset in 0..<totalCount {
+            let mailNum = offset + 1
+
+            // Pause / Cancel check
+            var loggedPause = false
+            while true {
+                let flags = readPausedAndCancelled()
+                if flags.cancelled {
+                    abortedByUser = true
+                    return
+                }
+                if !flags.paused { break }
+                if !loggedPause {
+                    loggedPause = true
+                    stateLock.lock()
+                    isActuallyPaused = true
+                    stateLock.unlock()
+                    let doneNow = stats.processed
+                    let totalNow = stats.total
+                    appendLog("Paused after email \(doneNow) of \(totalNow).")
+                    DispatchQueue.main.async {
+                        self.window.level = .normal
+                        self.updateButtonStates()
+                        self.statusLabel.stringValue = "Paused after email \(doneNow) of \(totalNow) — click \"Resume\"."
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.15)
+            }
+
+            autoreleasepool {
+                let loaded: LoadedLocalEmail
+                do {
+                    if sourceMode == .emlFolder {
+                        loaded = try EMLFolderImporter.loadEmail(from: emlFiles[offset], rootFolderURL: sourceURL, index: mailNum)
+                    } else if let imp = olmImporter {
+                        loaded = try imp.loadEmail(at: offset)
+                    } else {
+                        return
+                    }
+                } catch {
+                    let label = (sourceMode == .emlFolder) ? emlFiles[offset].lastPathComponent : (olmImporter?.messageEntries[offset].archivePath ?? "entry \(mailNum)")
+                    recordError("Import error (email \(mailNum) | \(label)): \(error.localizedDescription)")
+                    return
+                }
+
+                let item = loaded.meta
+                let parsed = loaded.document
+                let ds = shortDateFmt.string(from: item.receivedDate)
+                let shortSubj = item.subject.isEmpty ? "(no subject)" : String(item.subject.prefix(60))
+                let tag = "email \(mailNum) | \(ds) | \(shortSubj)"
+
+                DispatchQueue.main.async {
+                    self.statusLabel.stringValue = "Exporting email \(mailNum) of \(stats.total): \(shortSubj)"
+                }
+
+                // Resolve optional date-based subfolder
+                let subComponents = namingConfig.subfolders.relativeComponents(for: item.receivedDate)
+                var mailDestURL = destURL
+                for comp in subComponents {
+                    mailDestURL = mailDestURL.appendingPathComponent(comp, isDirectory: true)
+                }
+                let relSubPrefix = subComponents.isEmpty ? "" : subComponents.joined(separator: "/") + "/"
+
+                if !subComponents.isEmpty {
+                    let baseStd = destURL.standardizedFileURL.path
+                    let targetStd = mailDestURL.standardizedFileURL.path
+                    guard targetStd == baseStd || targetStd.hasPrefix(baseStd + "/") else {
+                        recordError("Security error (\(tag)): invalid subfolder path.")
+                        return
+                    }
+                    do {
+                        try FileManager.default.createDirectory(at: mailDestURL, withIntermediateDirectories: true)
+                    } catch {
+                        recordError("Subfolder error (\(tag)): \(error.localizedDescription)")
+                        return
+                    }
+                }
+
+                let mailCtx = NamingContext(
+                    date: item.receivedDate,
+                    subject: item.subject,
+                    senderName: item.senderName,
+                    senderEmail: item.senderEmail,
+                    mailboxName: item.mailboxName,
+                    isAttachment: false,
+                    itemIndex: 0,
+                    sequenceNumber: mailNum,
+                    attachmentStem: ""
+                )
+                let rawMailStem = NamingEngine.renderStem(config: namingConfig, context: mailCtx)
+                let collSuffix = FileHardening.collisionSuffix(in: mailDestURL, mailStem: rawMailStem)
+                let pdfFileName = "\(rawMailStem)\(collSuffix).pdf"
+                let pdfURL = mailDestURL.appendingPathComponent(pdfFileName)
+
+                var exportedURLs: [URL] = []
+
+                // 1) Render HTML-to-PDF (preserving clickable links & inline cid: images)
+                do {
+                    try HTMLToPDFExporter.renderHTMLToPDF(html: parsed.htmlBody, destinationURL: pdfURL)
+                    stats.okPdf += 1
+                    exportedURLs.append(pdfURL)
+                    appendLog("Saved PDF (\(sourceTag)): \(relSubPrefix)\(pdfFileName)")
+
+                    if ocrMode.appliesToMail {
+                        runOCROnPDF(url: pdfURL, relPath: "\(relSubPrefix)\(pdfFileName)", contextLabel: tag)
+                    }
+                } catch {
+                    recordError("HTML-to-PDF error (\(tag)): \(error.localizedDescription)")
+                }
+
+                // 2) Write attachments directly in pure Swift (zero AppleScript, zero -10000!)
+                let candidateAtts = parsed.attachments.filter { !(skipInline && $0.isInlineCID) }
+                for (attOffset, mimeAtt) in candidateAtts.enumerated() {
+                    let attIdx = attOffset + 1
+                    let fullClean = FileHardening.sanitizeName(mimeAtt.filename, maxLength: 240)
+                    let (rawStem, ext) = FileHardening.splitExtension(fullClean.isEmpty ? "attachment" : fullClean)
+                    var origStem = FileHardening.sanitizeName(rawStem, maxLength: namingConfig.attachmentMaxLength)
+                    if origStem.isEmpty { origStem = "attachment" }
+
+                    let attCtx = NamingContext(
+                        date: item.receivedDate,
+                        subject: item.subject,
+                        senderName: item.senderName,
+                        senderEmail: item.senderEmail,
+                        mailboxName: item.mailboxName,
+                        isAttachment: true,
+                        itemIndex: attIdx,
+                        sequenceNumber: mailNum,
+                        attachmentStem: origStem
+                    )
+                    let renderedAttStem = NamingEngine.renderStem(config: namingConfig, context: attCtx) + collSuffix
+                    let attURL = FileHardening.uniqueFileURL(in: mailDestURL, stem: renderedAttStem, ext: ext)
+
+                    do {
+                        try mimeAtt.data.write(to: attURL, options: .atomic)
+                        stats.okAttach += 1
+                        exportedURLs.append(attURL)
+                        appendLog("Saved attachment: \(relSubPrefix)\(attURL.lastPathComponent)")
+
+                        if ocrMode.appliesToAttachments && attURL.pathExtension.lowercased() == "pdf" {
+                            runOCROnPDF(url: attURL, relPath: "\(relSubPrefix)\(attURL.lastPathComponent)", contextLabel: "attachment \(attIdx) | \(tag)")
+                        }
+                    } catch {
+                        recordError("Attachment \(attIdx) write error (\(tag)): \(error.localizedDescription)")
+                    }
+                }
+
+                // 3) Apply unified email received date/time to Mail PDF + all attachments
+                if !exportedURLs.isEmpty {
+                    FileHardening.applyTimestamp(item.receivedDate, to: exportedURLs)
+                }
+            }
+
+            stats.processed = mailNum
+            let snap = stats
+            DispatchQueue.main.async {
+                self.progressLabel.stringValue = "Processed: \(snap.processed) of \(snap.total)"
+                self.progressBar.doubleValue = Double(snap.processed)
+                self.statsLabel.stringValue = "PDFs: \(snap.okPdf)   •   Attachments: \(snap.okAttach)   •   OCR: \(snap.ocrCount)   •   Errors: \(snap.errCount)"
+            }
         }
     }
 
@@ -2325,6 +2945,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainMenu.addItem(flowMenuItem)
         let flowMenu = NSMenu(title: "Workflow")
 
+        // Submenu: Mail Source
+        let savedCfg = NamingConfigStore.load()
+        let srcMenuItem = NSMenuItem(title: "Mail Source", action: nil, keyEquivalent: "")
+        let srcMenu = NSMenu(title: "Mail Source")
+        for (idx, mode) in MailSourceMode.allCases.enumerated() {
+            let mi = NSMenuItem(title: mode.displayName, action: #selector(MainController.selectSourceModeFromMenu(_:)), keyEquivalent: "")
+            mi.target = controller
+            mi.tag = idx
+            mi.state = (mode == savedCfg.exportOptions.sourceMode) ? .on : .off
+            srcMenu.addItem(mi)
+        }
+        srcMenuItem.submenu = srcMenu
+        controller.sourceModeMenuRef = srcMenu
+        flowMenu.addItem(srcMenuItem)
+
+        let chooseSourceItem = NSMenuItem(title: "Choose Source Folder / Archive…", action: #selector(MainController.chooseSource), keyEquivalent: "O")
+        chooseSourceItem.keyEquivalentModifierMask = [.command, .shift]
+        chooseSourceItem.target = controller
+        flowMenu.addItem(chooseSourceItem)
+
         let chooseItem = NSMenuItem(title: "Choose Destination Folder…", action: #selector(MainController.chooseFolder), keyEquivalent: "o")
         chooseItem.target = controller
         flowMenu.addItem(chooseItem)
@@ -2336,7 +2976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Submenu: Date Subfolders (1-click switching)
         let subMenuItem = NSMenuItem(title: "Date Subfolders", action: nil, keyEquivalent: "")
         let subMenu = NSMenu(title: "Date Subfolders")
-        let activeIdx = NamingConfigStore.load().subfolders.matchingQuickPresetIndex()
+        let activeIdx = savedCfg.subfolders.matchingQuickPresetIndex()
         for (idx, preset) in SubfolderConfig.quickPresets.enumerated() {
             let mi = NSMenuItem(title: preset.title, action: #selector(MainController.selectSubfolderPresetFromMenu(_:)), keyEquivalent: "")
             mi.target = controller
@@ -2349,7 +2989,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         flowMenu.addItem(subMenuItem)
 
         // Submenu: PDF Export Mode
-        let savedCfg = NamingConfigStore.load()
         let pdfModeMenuItem = NSMenuItem(title: "PDF Export Mode", action: nil, keyEquivalent: "")
         let pdfModeMenu = NSMenu(title: "PDF Export Mode")
         for (idx, mode) in PDFExportMode.allCases.enumerated() {

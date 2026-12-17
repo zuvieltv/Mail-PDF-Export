@@ -40,8 +40,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" \
-            build/Mail-PDF-Export.zip \
-            build/Mail-PDF-Export.zip.sha256 \
-            --title "Mail-PDF-Export $TAG" \
-            --generate-notes
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              build/Mail-PDF-Export.zip \
+              build/Mail-PDF-Export.zip.sha256 \
+              --clobber
+          else
+            gh release create "$TAG" \
+              build/Mail-PDF-Export.zip \
+              build/Mail-PDF-Export.zip.sha256 \
+              --title "Mail-PDF-Export $TAG" \
+              --generate-notes
+          fi

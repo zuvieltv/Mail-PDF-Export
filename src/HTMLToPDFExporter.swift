@@ -146,6 +146,106 @@ enum MIMEParser {
         )
     }
 
+    /// Builds a hardened offline printable HTML document from pre-parsed fields (used by Outlook .olm XML importer).
+    static func buildPreParsedDocument(
+        subject: String,
+        from: String,
+        to: String,
+        cc: String,
+        date: Date,
+        htmlBody rawHTML: String?,
+        plainBody rawPlain: String?,
+        cidMap: [String: String],
+        attachments: [MIMEAttachment]
+    ) -> ParsedEmailDocument {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .medium
+        let dateStr = df.string(from: date)
+
+        let bodyHTML: String
+        if var html = rawHTML, !html.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            for (cid, dataURL) in cidMap {
+                html = html.replacingOccurrences(of: "cid:\(cid)", with: dataURL, options: .caseInsensitive)
+            }
+            bodyHTML = sanitizeHTMLForOfflinePDF(html)
+        } else {
+            let escaped = escapeHTML(rawPlain ?? "")
+            let linked = linkifyPlainTextHTML(escaped)
+            bodyHTML = "<div class=\"plain-body\">\(linked)</div>"
+        }
+
+        let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
+        let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
+
+        return ParsedEmailDocument(
+            subject: subject,
+            from: from,
+            to: to,
+            cc: cc,
+            dateHeader: dateStr,
+            htmlBody: fullHTML,
+            attachments: attachments
+        )
+    }
+
+    /// Quick header-only metadata extraction for .eml files (avoids decoding multi-MB bodies during folder scan).
+    static func parseHeaderMetadata(rawSource: String) -> (subject: String, from: String, date: Date?) {
+        let normalized = rawSource.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let (headers, _) = splitHeadersAndBody(normalized)
+        let subject = decodeRFC2047(headers["subject"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let from = decodeRFC2047(headers["from"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = (headers["date"]).flatMap { parseEmailDate($0) }
+        return (subject, from, date)
+    }
+
+    /// Parses common RFC 5322 and ISO-8601 email Date header values.
+    static func parseEmailDate(_ raw: String) -> Date? {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        // Strip optional parenthesized timezone comments like "(CET)" or "(UTC)"
+        if let rx = try? NSRegularExpression(pattern: "\\s*\\([^)]*\\)\\s*") {
+            let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+            cleaned = rx.stringByReplacingMatches(in: cleaned, range: range, withTemplate: " ").trimmingCharacters(in: .whitespaces)
+        }
+        // Collapse multiple spaces
+        while cleaned.contains("  ") {
+            cleaned = cleaned.replacingOccurrences(of: "  ", with: " ")
+        }
+
+        let isoWithFrac = ISO8601DateFormatter()
+        isoWithFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoWithFrac.date(from: cleaned) { return d }
+
+        let isoStd = ISO8601DateFormatter()
+        isoStd.formatOptions = [.withInternetDateTime]
+        if let d = isoStd.date(from: cleaned) { return d }
+
+        let formats = [
+            "EEE, d MMM yyyy HH:mm:ss Z",
+            "EEE, dd MMM yyyy HH:mm:ss Z",
+            "d MMM yyyy HH:mm:ss Z",
+            "dd MMM yyyy HH:mm:ss Z",
+            "EEE, d MMM yyyy HH:mm Z",
+            "d MMM yyyy HH:mm Z",
+            "EEE, d MMM yyyy HH:mm:ss zzz",
+            "d MMM yyyy HH:mm:ss zzz",
+            "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            "yyyy-MM-dd HH:mm:ss Z",
+            "yyyy-MM-dd HH:mm:ss"
+        ]
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in formats {
+            df.dateFormat = fmt
+            if let d = df.date(from: cleaned) {
+                return d
+            }
+        }
+        return nil
+    }
+
     private static func splitHeadersAndBody(_ raw: String) -> ([String: String], String) {
         let headerSection: String
         let bodySection: String

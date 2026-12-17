@@ -20,6 +20,7 @@ SWIFT_FILES=(
   "$ROOT_DIR/src/main.swift"
   "$ROOT_DIR/src/ExportOptions.swift"
   "$ROOT_DIR/src/HTMLToPDFExporter.swift"
+  "$ROOT_DIR/src/LocalMailImporter.swift"
   "$ROOT_DIR/src/NamingEngine.swift"
   "$ROOT_DIR/src/PDFOCREngine.swift"
   "$ROOT_DIR/src/MailPDFExport.swift"

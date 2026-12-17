@@ -2,6 +2,15 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [3.0] - 2026-12-17
+
+### Added — Multi-Client Support (Apple Mail + Outlook for Mac `.olm` + `.eml` / `.emlx`)
+- **Mail Source Selector (`Apple Mail` | `.eml / .emlx Folder` | `Outlook for Mac Archive (.olm)`):** Available directly in the main window and under `Workflow → Mail Source` (with `Cmd+Shift+O` to pick the source folder or `.olm` archive). Works with **New Outlook for Mac**, **Legacy Outlook**, **Thunderbird**, and any standard RFC 5322 `.eml`/`.emlx` export — without needing Apple Mail or Accessibility / Device Control permissions.
+- **Native Pure-Swift ZIP / ZIP64 Reader (`src/LocalMailImporter.swift`):** Uses Apple's built-in `Compression` framework for random-access streaming reads of multi-gigabyte `.olm` archives (including ZIP64 > 4 GB) with zero shell execution (`/bin/sh`), zero temporary disk extraction, ZIP-Slip path-traversal protection, and a 256 MB per-entry ZIP-bomb cap.
+- **Microsoft Outlook for Mac `.olm` XML & Embedded `.eml` Importer:** Streams Outlook `message_*.xml` entries via XXE-hardened `XMLParser`, resolves inline `cid:` images into offline HTML PDFs, extracts all attachments directly, filters out `smime.p7s` / `signature.asc` signatures, and preserves mailbox/account metadata.
+- **Recursive `.eml` & `.emlx` Folder Importer:** Recursively scans folders (with symlink containment checks), strips Apple Mail `.emlx` byte-count headers, parses RFC 5322 `Date` headers, and feeds every message through the full HTML-to-PDF, Vision OCR, ISO-8601 Date Subfolder, and Transnomino-style File Naming pipeline.
+- **Live Naming Preview for Local Sources:** The File Naming editor (`Cmd+N`) now loads real sample emails from the selected `.eml` folder or `.olm` archive when in local source mode.
+
 ## [2.9.2] - 2026-12-17
 
 ### Fixed & Improved

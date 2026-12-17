@@ -1,8 +1,8 @@
 # Mail-PDF-Export
 
-Native macOS app (Universal Binary for Apple Silicon & Intel, macOS 13.0+) for exporting Apple Mail messages and attachments as clean, organized PDFs — featuring Transnomino-style **File Naming**, automatic **Date Subfolders** (*Year / Month / KW*), selectable **HTML-to-PDF** export (preserving clickable hyperlinks), and optional on-device **Apple Vision OCR** for searchable PDFs.
+Native macOS app (Universal Binary for Apple Silicon & Intel, macOS 13.0+) for exporting emails and attachments from **Apple Mail**, **Microsoft Outlook for Mac (`.olm` archives & `.eml` drag-and-drop)**, and **Thunderbird / `.eml` folders** as clean, organized PDFs — featuring Transnomino-style **File Naming**, automatic **Date Subfolders** (*Year / Month / KW*), **HTML-to-PDF** export (preserving clickable hyperlinks), and optional on-device **Apple Vision OCR** for searchable PDFs.
 
-**100% local & offline** — zero cloud services, zero telemetry, zero third-party dependencies.
+**100% local & offline** — zero cloud services, zero telemetry, zero third-party dependencies, zero shell execution.
 
 ---
 
@@ -37,6 +37,10 @@ Download the latest ready-to-use macOS app (`Mail-PDF-Export.zip` + `Mail-PDF-Ex
 
 ## 2. Usage & Features
 
+- **Mail Source (`Mail source` selector or `Workflow → Mail Source` / `Cmd+Shift+O`):**
+  - **Apple Mail (selected emails):** Export currently selected messages directly from Apple Mail.
+  - **Folder with `.eml` / `.emlx` files (Outlook / Thunderbird):** Drag emails out of **New Outlook for Mac**, **Legacy Outlook**, or **Thunderbird** into any folder and convert the entire folder tree offline at full SSD speed — no Apple Mail or Device Control permissions required.
+  - **Outlook for Mac Archive (`.olm`):** Export your mailbox or folders in Outlook for Mac (*File → Export → `.olm`*) and open the `.olm` archive directly. Uses a native Pure-Swift random-access ZIP/ZIP64 reader (zero temp extraction, handles >4 GB archives) to render Outlook XML messages & inline `cid:` images as clickable PDFs and extract all real attachments.
 - **Readme / Help (`Cmd+?`):** Opens the built-in Quick-Start Guide directly inside the app.
 - **Destination Folder (`Choose Folder…` / `Cmd+O`):** Set or change your export folder before starting. Saved automatically under `~/Library/Application Support/Mail-PDF-Export/target_folder.txt`.
 - **PDF Export Mode (`PDF export mode` selector or `Workflow → PDF Export Mode`):**
@@ -82,7 +86,7 @@ The script compiles a Universal Binary (`arm64` + `x86_64`), packages `build/Mai
 - **Minimal `Info.plist`:** Declares only `NSAppleEventsUsageDescription`.
 - **Input & Path Hardening:** Every final filename is sanitized against path traversal (`..`), control characters, and Unicode Bidi spoofing (`U+202E`). Subfolder targets are verified to stay strictly inside the destination folder. Attachments are saved passively and never executed.
 - **Protected Settings & Clipboard Safety:** Config files use `0700`/`0600` owner-only permissions. Existing clipboard contents are backed up before export and restored afterward.
-- **Auditable Source Code:** Full Swift source code is in `src/` (`main.swift`, `MailPDFExport.swift`, `NamingEngine.swift`, `ExportOptions.swift`, `HTMLToPDFExporter.swift`, `PDFOCREngine.swift`).
+- **Auditable Source Code:** Full Swift source code is in `src/` (`main.swift`, `MailPDFExport.swift`, `NamingEngine.swift`, `ExportOptions.swift`, `HTMLToPDFExporter.swift`, `LocalMailImporter.swift`, `PDFOCREngine.swift`).
 
 ### Optional for IT Teams: Official Apple Signing & Notarization
 ```bash

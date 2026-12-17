@@ -6,6 +6,7 @@ Security fixes are provided for the latest minor/patch release of **Mail-PDF-Exp
 
 | Version | Supported |
 | ------- | --------- |
+| 3.0.x   | Yes       |
 | 2.9.x   | Yes       |
 | < 2.9   | No        |
 
