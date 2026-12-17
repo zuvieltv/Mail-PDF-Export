@@ -1,0 +1,75 @@
+name: Bug Report
+description: Report a bug or export error in Mail-PDF-Export
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please remove private email addresses or sensitive subjects from any logs before posting.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug or unexpected behavior.
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: Mail-PDF-Export Version
+      placeholder: "e.g. 2.9.1"
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: "e.g. macOS 15.3 (Apple Silicon) / macOS 27.2 (ARM64)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: export_mode
+    attributes:
+      label: PDF Export Mode
+      options:
+        - HTML-to-PDF (clickable links)
+        - Apple Mail Native Print
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ocr_mode
+    attributes:
+      label: PDF OCR Mode
+      options:
+        - Off
+        - Mail PDFs & PDF Attachments
+        - Mail PDFs only
+        - PDF Attachments only
+    validations:
+      required: false
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Select ...
+        2. Start export with ...
+        3. Observe error ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Error Log (optional)
+      description: Paste relevant lines from the app log or `export_errors_*.txt` (redact personal data).
+      render: text
+    validations:
+      required: false

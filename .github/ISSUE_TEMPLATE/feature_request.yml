@@ -1,0 +1,28 @@
+name: Feature Request
+description: Suggest an improvement or new feature for Mail-PDF-Export
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or problem would this feature help with?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you would like this feature to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional Context (optional)
+      description: Any examples, naming patterns, or edge cases to consider.
+    validations:
+      required: false
