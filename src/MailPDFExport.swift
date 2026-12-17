@@ -4,7 +4,7 @@ import ApplicationServices
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v2.9) — Quick Start Guide & Help
+Mail-PDF-Export (v2.9.1) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports selected emails from Apple Mail as PDFs together with all original attachments — 100% locally, with zero cloud services and zero network connections.
@@ -487,49 +487,38 @@ final class MailBridge {
         return items
     }
 
-    private static func messageResolverSnippet(for item: MailItemMeta) -> String {
-        // Direct O(1) by-ID mailbox lookup first (avoids re-fetching a 6,000+ item selection array on every email);
-        // falls back to selected messages (with O(1) script-object indexing) for nested/smart mailboxes.
+    static func messageResolverSnippet(for item: MailItemMeta) -> String {
+        // Uses a top-level script buffer (SelBuf) for O(1) indexed access into Mail's selection,
+        // falling back to mailbox/account lookup if the user changed selection during export.
         return """
+        script SelBuf
+            property selList : {}
+        end script
         set targetMsg to missing value
         tell application "Mail"
-            if \(item.messageID) > 0 and \(asLiteral(item.mailboxName)) is not "" then
-                try
-                    if \(asLiteral(item.accountName)) is not "" then
-                        set targetMsg to message id \(item.messageID) of mailbox \(asLiteral(item.mailboxName)) of account \(asLiteral(item.accountName))
-                    else
-                        set targetMsg to message id \(item.messageID) of mailbox \(asLiteral(item.mailboxName))
-                    end if
-                end try
-            end if
-            if targetMsg is missing value then
-                script SelBuf
-                    property selList : {}
-                end script
-                try
-                    set SelBuf's selList to selected messages of message viewer 1
-                    set selCount to count of SelBuf's selList
-                    if \(item.index) ≤ selCount then
-                        set cand to item \(item.index) of SelBuf's selList
-                        if (id of cand) is \(item.messageID) then set targetMsg to cand
-                    end if
-                    if targetMsg is missing value then
-                        repeat with k from 1 to selCount
-                            set cand to item k of SelBuf's selList
-                            if (id of cand) is \(item.messageID) then
-                                set targetMsg to cand
-                                exit repeat
-                            end if
-                        end repeat
-                    end if
-                end try
-            end if
+            try
+                set SelBuf's selList to selected messages of message viewer 1
+                set selCount to count of SelBuf's selList
+                if \(item.index) ≤ selCount then
+                    set cand to item \(item.index) of SelBuf's selList
+                    if (id of cand) is \(item.messageID) then set targetMsg to cand
+                end if
+                if targetMsg is missing value then
+                    repeat with k from 1 to selCount
+                        set cand to item k of SelBuf's selList
+                        if (id of cand) is \(item.messageID) then
+                            set targetMsg to cand
+                            exit repeat
+                        end if
+                    end repeat
+                end if
+            end try
             if targetMsg is missing value and \(asLiteral(item.mailboxName)) is not "" then
                 try
                     if \(asLiteral(item.accountName)) is not "" then
-                        set targetMsg to first message of mailbox \(asLiteral(item.mailboxName)) of account \(asLiteral(item.accountName)) whose id is \(item.messageID)
+                        set targetMsg to (first message of mailbox \(asLiteral(item.mailboxName)) of account \(asLiteral(item.accountName)) whose id is \(item.messageID))
                     else
-                        set targetMsg to first message of mailbox \(asLiteral(item.mailboxName)) whose id is \(item.messageID)
+                        set targetMsg to (first message of mailbox \(asLiteral(item.mailboxName)) whose id is \(item.messageID))
                     end if
                 end try
             end if
@@ -1124,7 +1113,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 2.9  •  Apple Mail & HTML-to-PDF Export with Direct MIME Attachments & Native OCR (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 2.9.1  •  Apple Mail & HTML-to-PDF Export with Direct MIME Attachments & Native OCR (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 

@@ -2,6 +2,11 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [2.9.1] - 2026-12-17
+
+### Fixed
+- **AppleScript Syntax Hotfix (`-2741`):** Fixed a syntax error in `messageResolverSnippet` introduced in `v2.9` (`Expected end of line but found number. (-2741)`) by moving the O(1) `SelBuf` script buffer to the top level and using Apple Mail's valid `first message of mailbox ... whose id is ...` lookup syntax. Verified all generated AppleScript templates with `NSAppleScript.compileAndReturnError`.
+
 ## [2.9] - 2026-12-17
 
 ### Fixed & Improved (Large-Batch Reliability for 6,000+ Emails)
