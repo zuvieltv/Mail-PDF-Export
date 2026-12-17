@@ -2,6 +2,15 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [2.9.2] - 2026-12-17
+
+### Fixed & Improved
+- **Fix `-10000` Errors on Fallback Attachments:** Removed the hidden dot-prefixed temporary staging filename (`.mpe_stage_...`) when Apple Mail saves fallback attachments — Apple Mail's sandbox rejects dot-prefixed targets with error `-10000`. Fallback attachments now save directly to the clean destination filename first (with a non-dot `mpe_stage_...` retry fallback).
+- **Skip Detached S/MIME & PGP Signatures (`smime.p7s` / `signature.asc`):** Filtered out `application/x-pkcs7-signature`, `application/pkcs7-signature`, `application/pgp-signature`, `smime.p7s`, and `signature.asc` before attachment extraction so signed emails (e.g. DHL Paket) no longer export hundreds of useless `.p7s` signature files.
+- **2×–3× Faster Timeout Recovery on Slow/Uncached Emails:** Replaced the overlapping `45s` → `75s` retry on `source of targetMsg` with a single clean `65s` timeout, preventing a second queued `source` call from stalling Apple Mail's scripting thread for 5+ minutes per slow email.
+- **Immediate Selection Count on Export Start:** Displays the total selected email count right away (`Reading metadata for N emails from Apple Mail…`) before snapshotting metadata.
+- **Security Hardening (CodeQL Verified — 0 Alerts):** Hardened HTML tag filtering against spaced closing tags (`</script >`, `</iframe >`, `</object >`) and added strict path standardization & home/`/Volumes` containment validation when loading `target_folder.txt`.
+
 ## [2.9.1] - 2026-12-17
 
 ### Fixed

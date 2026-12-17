@@ -145,6 +145,12 @@ Content-Disposition: attachment; filename*=UTF-8''Rechnung%20M%C3%A4rz.pdf\r
 Content-Transfer-Encoding: base64\r
 \r
 JVBERi0xLjQK\r
+--MIX\r
+Content-Type: application/x-pkcs7-signature; name="smime.p7s"\r
+Content-Disposition: attachment; filename="smime.p7s"\r
+Content-Transfer-Encoding: base64\r
+\r
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\r
 --MIX--\r
 """
 
@@ -154,7 +160,8 @@ check(doc.htmlBody.contains("data:image/png;base64,"), "CID inline image convert
 check(!doc.htmlBody.lowercased().contains("<script"), "HTML sanitizer strips <script>")
 check(!doc.htmlBody.lowercased().contains("<iframe"), "HTML sanitizer strips <iframe>")
 check(doc.htmlBody.contains("https://example.com"), "HTML sanitizer preserves clickable links")
-check(doc.attachments.count == 2, "MIME parser extracts both inline and regular attachments")
+check(doc.attachments.count == 2, "MIME parser extracts inline & real attachments while skipping smime.p7s")
+check(!doc.attachments.contains(where: { $0.filename.lowercased() == "smime.p7s" }), "Detached S/MIME signature smime.p7s is skipped")
 
 let inlineAtts = doc.attachments.filter { $0.isInlineCID }
 let realAtts = doc.attachments.filter { !$0.isInlineCID }

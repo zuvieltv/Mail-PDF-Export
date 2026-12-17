@@ -241,11 +241,22 @@ enum MIMEParser {
             return
         }
 
+        // Skip detached cryptographic signature metadata (S/MIME smime.p7s & PGP signature.asc)
+        let lowerFname = (partFilename ?? "").lowercased()
+        let isSignatureMetadata = mimeType == "application/pkcs7-signature"
+            || mimeType == "application/x-pkcs7-signature"
+            || mimeType == "application/pgp-signature"
+            || lowerFname == "smime.p7s"
+            || lowerFname == "signature.asc"
+        if isSignatureMetadata {
+            return
+        }
+
         // Non-body attachments (PDFs, calendar .ics, documents, images, explicit text attachments, etc.)
         let isBodyText = (mimeType == "text/html" || mimeType == "text/plain") && !isExplicitAttachment && partFilename == nil
         let isNonBodyAttachment = isExplicitAttachment
             || (partFilename != nil && !isBodyText)
-            || (!mimeType.hasPrefix("text/") && mimeType != "application/pkcs7-signature" && mimeType != "application/pgp-signature")
+            || !mimeType.hasPrefix("text/")
             || mimeType == "text/calendar"
 
         if isNonBodyAttachment {

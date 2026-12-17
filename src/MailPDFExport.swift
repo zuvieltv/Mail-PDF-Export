@@ -4,7 +4,7 @@ import ApplicationServices
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v2.9.1) — Quick Start Guide & Help
+Mail-PDF-Export (v2.9.2) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports selected emails from Apple Mail as PDFs together with all original attachments — 100% locally, with zero cloud services and zero network connections.
@@ -827,7 +827,7 @@ final class MailBridge {
     }
 
     /// Fetches raw RFC 5322 / MIME source of one email directly from Apple Mail (for HTML-to-PDF mode)
-    static func fetchRawMessageSource(item: MailItemMeta, timeoutSeconds: Int = 45) throws -> String {
+    static func fetchRawMessageSource(item: MailItemMeta, timeoutSeconds: Int = 65) throws -> String {
         let src = """
         with timeout of \(timeoutSeconds) seconds
             \(messageResolverSnippet(for: item))
@@ -843,14 +843,9 @@ final class MailBridge {
         return raw
     }
 
-    /// Fetches raw MIME source with 1 automatic retry (45s → 75s) to ride out uncached IMAP downloads
+    /// Fetches raw MIME source with a single clean 65s timeout (avoids double-queuing a stalled Apple Mail scripting thread)
     static func fetchRawMessageSourceWithRetry(item: MailItemMeta) throws -> String {
-        do {
-            return try fetchRawMessageSource(item: item, timeoutSeconds: 45)
-        } catch {
-            Thread.sleep(forTimeInterval: 1.5)
-            return try fetchRawMessageSource(item: item, timeoutSeconds: 75)
-        }
+        return try fetchRawMessageSource(item: item, timeoutSeconds: 65)
     }
 
     /// Lightweight fallback when raw MIME source times out (reads only plain text body + headers, no multi-MB attachment payloads)
@@ -1118,7 +1113,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 2.9.1  •  Apple Mail & HTML-to-PDF Export with Direct MIME Attachments & Native OCR (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 2.9.2  •  Apple Mail & HTML-to-PDF Export with Direct MIME Attachments & Native OCR (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -1881,36 +1876,31 @@ final class MainController: NSObject, NSWindowDelegate {
         }
 
         func saveAttachmentViaMailWithStaging(item: MailItemMeta, attachmentIndex: Int, finalURL: URL) throws {
-            let needsMove = finalURL.deletingLastPathComponent().standardizedFileURL != destURL.standardizedFileURL
-            let stageURL: URL = needsMove
-                ? destURL.appendingPathComponent(".mpe_stage_\(UUID().uuidString)\(finalURL.pathExtension.isEmpty ? "" : "." + finalURL.pathExtension)")
-                : finalURL
-            defer {
-                if needsMove && FileManager.default.fileExists(atPath: stageURL.path) {
-                    try? FileManager.default.removeItem(at: stageURL)
+            // 1) Save directly to finalURL (non-dot filename works cleanly with Apple Mail's sandbox)
+            do {
+                try MailBridge.saveAttachment(item: item, attachmentIndex: attachmentIndex, destinationPosix: finalURL.path)
+                return
+            } catch let directErr {
+                // 2) Retry once after a brief pause via a non-dot staging name in root destURL, then move
+                let needsMove = finalURL.deletingLastPathComponent().standardizedFileURL != destURL.standardizedFileURL
+                Thread.sleep(forTimeInterval: 0.8)
+                guard needsMove else {
+                    try MailBridge.saveAttachment(item: item, attachmentIndex: attachmentIndex, destinationPosix: finalURL.path)
+                    return
                 }
-            }
-
-            var lastErr: Error?
-            for attempt in 1...2 {
+                let extPart = finalURL.pathExtension.isEmpty ? "" : "." + finalURL.pathExtension
+                let stageURL = destURL.appendingPathComponent("mpe_stage_\(UUID().uuidString.prefix(8))\(extPart)")
+                defer {
+                    if FileManager.default.fileExists(atPath: stageURL.path) {
+                        try? FileManager.default.removeItem(at: stageURL)
+                    }
+                }
                 do {
                     try MailBridge.saveAttachment(item: item, attachmentIndex: attachmentIndex, destinationPosix: stageURL.path)
-                    if needsMove {
-                        try FileManager.default.moveItem(at: stageURL, to: finalURL)
-                    }
-                    return
+                    try FileManager.default.moveItem(at: stageURL, to: finalURL)
                 } catch {
-                    lastErr = error
-                    if attempt == 1 {
-                        if needsMove && FileManager.default.fileExists(atPath: stageURL.path) {
-                            try? FileManager.default.removeItem(at: stageURL)
-                        }
-                        Thread.sleep(forTimeInterval: 0.8)
-                    }
+                    throw directErr
                 }
-            }
-            if let err = lastErr {
-                throw err
             }
         }
 
@@ -1959,6 +1949,15 @@ final class MainController: NSObject, NSWindowDelegate {
                 self.refreshSelectionCount()
                 NSApp.activate(ignoringOtherApps: true)
                 self.window.makeKeyAndOrderFront(nil)
+            }
+        }
+
+        // Quickly show total selected count right away before snapshotting metadata
+        if let preCount = try? MailBridge.fetchSelectionCount(), preCount > 0 {
+            DispatchQueue.main.async {
+                self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: \(preCount)"
+                self.progressLabel.stringValue = "Processed: 0 of \(preCount)"
+                self.statusLabel.stringValue = "Reading metadata for \(preCount) emails from Apple Mail…"
             }
         }
 
