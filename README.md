@@ -93,6 +93,12 @@ xcrun stapler staple build/Mail-PDF-Export.app
 
 ---
 
+## Support
+
+**Mail-PDF-Export** is free, open-source, and 100% local. If it saved you time exporting your emails, you can support further development on **[Ko-fi](https://ko-fi.com/zuvieltv)**.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE).
