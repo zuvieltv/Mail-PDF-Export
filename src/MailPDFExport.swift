@@ -178,10 +178,15 @@ enum ConfigStore {
             return nil
         }
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, cleaned.hasPrefix("/") else { return nil }
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: cleaned, isDirectory: &isDir), isDir.boolValue {
-            return URL(fileURLWithPath: cleaned, isDirectory: true)
+        guard !cleaned.isEmpty, cleaned.hasPrefix("/"), !cleaned.contains("\0") else { return nil }
+        let candidate = URL(fileURLWithPath: cleaned, isDirectory: true).standardizedFileURL
+        guard !candidate.pathComponents.contains("..") else { return nil }
+        let stdPath = candidate.path
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        let allowedRoot = (stdPath == homePath || stdPath.hasPrefix(homePath + "/") || stdPath.hasPrefix("/Volumes/"))
+        guard allowedRoot else { return nil }
+        if let vals = try? candidate.resourceValues(forKeys: [.isDirectoryKey]), vals.isDirectory == true {
+            return candidate
         }
         return nil
     }

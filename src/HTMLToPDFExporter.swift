@@ -509,18 +509,26 @@ enum MIMEParser {
     private static func sanitizeHTMLForOfflinePDF(_ html: String) -> String {
         var out = html
         let stripPatterns = [
-            "(?is)<script\\b[^>]*>.*?</script>",
-            "(?is)<iframe\\b[^>]*>.*?</iframe>",
-            "(?is)<object\\b[^>]*>.*?</object>",
+            "(?is)<script\\b[^>]*>.*?</script\\s*[^>]*>",
+            "(?is)</?script\\b[^>]*>",
+            "(?is)<iframe\\b[^>]*>.*?</iframe\\s*[^>]*>",
+            "(?is)</?iframe\\b[^>]*>",
+            "(?is)<object\\b[^>]*>.*?</object\\s*[^>]*>",
+            "(?is)</?object\\b[^>]*>",
             "(?is)<embed\\b[^>]*>",
             "(?is)<link\\b[^>]*rel\\s*=\\s*[\"']?stylesheet[\"']?[^>]*>",
             "(?is)<meta\\b[^>]*http-equiv\\s*=\\s*[\"']?(?:refresh|content-security-policy)[\"']?[^>]*>"
         ]
-        for p in stripPatterns {
-            if let rx = try? NSRegularExpression(pattern: p) {
-                let range = NSRange(out.startIndex..<out.endIndex, in: out)
-                out = rx.stringByReplacingMatches(in: out, range: range, withTemplate: "")
+        // Run repeatedly until stable so nested/obfuscated tags (e.g. <scr<script>ipt> or </script >) cannot survive
+        for _ in 0..<3 {
+            let before = out
+            for p in stripPatterns {
+                if let rx = try? NSRegularExpression(pattern: p) {
+                    let range = NSRange(out.startIndex..<out.endIndex, in: out)
+                    out = rx.stringByReplacingMatches(in: out, range: range, withTemplate: "")
+                }
             }
+            if out == before { break }
         }
         return out
     }

@@ -130,7 +130,7 @@ Content-Type: multipart/related; boundary="REL"\r
 --REL\r
 Content-Type: text/html; charset="utf-8"\r
 \r
-<html><body><script>alert(1)</script><iframe src="https://evil.example"></iframe><p>Hello <img src="cid:logo123"></p><a href="https://example.com">Link</a></body></html>\r
+<html><body><script>alert(1)</script ><iframe src="https://evil.example"></iframe ><p>Hello <img src="cid:logo123"></p><a href="https://example.com">Link</a></body></html>\r
 --REL\r
 Content-Type: image/png; name="logo.png"\r
 Content-ID: <logo123>\r
