@@ -1,0 +1,36 @@
+name: CI Build & Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run unit & AppleScript syntax tests
+        run: |
+          chmod +x ./tests/run_tests.sh
+          ./tests/run_tests.sh
+
+      - name: Build Universal Binary & Release Archive
+        run: |
+          chmod +x ./build.sh
+          ./build.sh
+
+      - name: Verify Universal Binary architectures & SHA-256 checksum
+        run: |
+          lipo -info build/Mail-PDF-Export.app/Contents/MacOS/MailPDFExport
+          cd build
+          shasum -a 256 -c Mail-PDF-Export.zip.sha256
