@@ -199,16 +199,16 @@ check(PureSwiftZipReader.sanitizeArchivePath("./Accounts/Work/message_00001.xml"
 // 7) Local .eml & .emlx Folder Importer tests
 if let emlFixtureDir = ProcessInfo.processInfo.environment["MPE_TEST_EML_DIR"] {
     let dirURL = URL(fileURLWithPath: emlFixtureDir, isDirectory: true)
-    let discovered = EMLFolderImporter.discoverEmailFiles(in: dirURL)
+    let discovered = EMLFolderImporter.discoverMessageFiles(in: dirURL)
     check(discovered.count == 2, "EMLFolderImporter discovers both .eml and .emlx recursively")
-    let loadedEML = try! EMLFolderImporter.loadEmail(from: discovered[0], rootFolderURL: dirURL, index: 1)
+    let loadedEML = try! EMLFolderImporter.loadMessage(from: discovered[0], rootFolderURL: dirURL, index: 1)
     check(loadedEML.meta.subject == "Rechnung März", "EMLFolderImporter decodes RFC 2047 subject")
     check(loadedEML.meta.mailboxName == "Invoices", "EMLFolderImporter derives mailbox name from subfolder")
     let cal = Calendar(identifier: .gregorian)
     check(cal.component(.year, from: loadedEML.meta.receivedDate) == 2025 && cal.component(.month, from: loadedEML.meta.receivedDate) == 3, "EMLFolderImporter parses RFC 5322 Date header")
     check(loadedEML.document.attachments.filter { !$0.isInlineCID }.count == 1, "EMLFolderImporter extracts PDF attachment and skips smime.p7s")
 
-    let loadedEMLX = try! EMLFolderImporter.loadEmail(from: discovered[1], rootFolderURL: dirURL, index: 2)
+    let loadedEMLX = try! EMLFolderImporter.loadMessage(from: discovered[1], rootFolderURL: dirURL, index: 2)
     check(loadedEMLX.meta.subject == "Apple Mail EMLX Test", "EMLFolderImporter strips .emlx byte-count header & parses message")
 }
 
@@ -217,7 +217,7 @@ if let olmFixturePath = ProcessInfo.processInfo.environment["MPE_TEST_OLM_PATH"]
     let olmURL = URL(fileURLWithPath: olmFixturePath, isDirectory: false)
     let importer = try! OLMArchiveImporter(archiveURL: olmURL)
     check(importer.messageEntries.count == 1, "OLMArchiveImporter discovers Outlook XML email and skips calendar XML")
-    let loaded = try! importer.loadEmail(at: 0)
+    let loaded = try! importer.loadMessage(at: 0)
     check(loaded.meta.subject == "Outlook Quartalsbericht Q4", "OLMArchiveImporter parses OPFMessageCopySubject")
     check(loaded.meta.senderName == "Alice Example" && loaded.meta.senderEmail == "alice@example.com", "OLMArchiveImporter parses sender name & email")
     check(loaded.meta.mailboxName == "Inbox" && loaded.meta.accountName == "Work", "OLMArchiveImporter extracts mailbox & account from archive path")

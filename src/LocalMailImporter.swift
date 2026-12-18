@@ -3,9 +3,9 @@ import Compression
 
 // MARK: - Unified Local Email Result (Shared by .eml Folder & Outlook .olm Archive)
 
-struct LoadedLocalEmail {
+struct LoadedLocalMessage {
     let meta: MailItemMeta
-    let document: ParsedEmailDocument
+    let document: ParsedMailDocument
 }
 
 enum LocalImportError: LocalizedError {
@@ -356,7 +356,7 @@ final class PureSwiftZipReader {
 
 enum EMLFolderImporter {
     /// Recursively discovers all .eml and .emlx files strictly inside `folderURL`.
-    static func discoverEmailFiles(in folderURL: URL) -> [URL] {
+    static func discoverMessageFiles(in folderURL: URL) -> [URL] {
         let rootStd = folderURL.standardizedFileURL.path
         let fm = FileManager.default
         guard let enumerator = fm.enumerator(
@@ -382,10 +382,10 @@ enum EMLFolderImporter {
         return results
     }
 
-    /// Reads and parses a single .eml or .emlx file into unified MailItemMeta + ParsedEmailDocument.
-    static func loadEmail(from fileURL: URL, rootFolderURL: URL, index: Int) throws -> LoadedLocalEmail {
+    /// Reads and parses a single .eml or .emlx file into unified MailItemMeta + ParsedMailDocument.
+    static func loadMessage(from fileURL: URL, rootFolderURL: URL, index: Int) throws -> LoadedLocalMessage {
         let rawData = try Data(contentsOf: fileURL)
-        let rawSource = decodeRawEmailSource(rawData, isEMLX: fileURL.pathExtension.lowercased() == "emlx")
+        let rawSource = decodeRawMessageSource(rawData, isEMLX: fileURL.pathExtension.lowercased() == "emlx")
 
         let fallbackDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
         let fallbackSubject = fileURL.deletingPathExtension().lastPathComponent
@@ -414,10 +414,10 @@ enum EMLFolderImporter {
             receivedDate: effectiveDate,
             attachmentCount: parsedDoc.attachments.count
         )
-        return LoadedLocalEmail(meta: meta, document: parsedDoc)
+        return LoadedLocalMessage(meta: meta, document: parsedDoc)
     }
 
-    static func decodeRawEmailSource(_ data: Data, isEMLX: Bool) -> String {
+    static func decodeRawMessageSource(_ data: Data, isEMLX: Bool) -> String {
         var payload = data
         if isEMLX {
             // Apple Mail .emlx starts with ASCII byte-count line ("12345\n") followed by exact RFC 5322 bytes + XML plist trailer
@@ -494,7 +494,7 @@ final class OLMArchiveImporter {
         self.messageEntries = found
     }
 
-    func loadEmail(at zeroBasedOffset: Int) throws -> LoadedLocalEmail {
+    func loadMessage(at zeroBasedOffset: Int) throws -> LoadedLocalMessage {
         let entryKind = messageEntries[zeroBasedOffset]
         let index = zeroBasedOffset + 1
 
@@ -502,7 +502,7 @@ final class OLMArchiveImporter {
         case .embeddedEML(let zipEntry):
             let rawData = try zip.readData(for: zipEntry)
             let isEMLX = zipEntry.name.lowercased().hasSuffix(".emlx")
-            let rawSource = EMLFolderImporter.decodeRawEmailSource(rawData, isEMLX: isEMLX)
+            let rawSource = EMLFolderImporter.decodeRawMessageSource(rawData, isEMLX: isEMLX)
             let headerMeta = MIMEParser.parseHeaderMetadata(rawSource: rawSource)
             let fallbackSubject = ((zipEntry.name as NSString).lastPathComponent as NSString).deletingPathExtension
             let effectiveSubject = headerMeta.subject.isEmpty ? fallbackSubject : headerMeta.subject
@@ -527,7 +527,7 @@ final class OLMArchiveImporter {
                 receivedDate: effectiveDate,
                 attachmentCount: parsedDoc.attachments.count
             )
-            return LoadedLocalEmail(meta: meta, document: parsedDoc)
+            return LoadedLocalMessage(meta: meta, document: parsedDoc)
 
         case .outlookXML(let zipEntry):
             let xmlData = try zip.readData(for: zipEntry)
@@ -546,8 +546,8 @@ final class OLMArchiveImporter {
 
             let toDisplay = parsedXML.toAddresses.joined(separator: ", ")
             let ccDisplay = parsedXML.ccAddresses.joined(separator: ", ")
-            let receivedDate = MIMEParser.parseEmailDate(parsedXML.receivedTime)
-                ?? MIMEParser.parseEmailDate(parsedXML.sentTime)
+            let receivedDate = MIMEParser.parseMessageDate(parsedXML.receivedTime)
+                ?? MIMEParser.parseMessageDate(parsedXML.sentTime)
                 ?? Date()
 
             let mailboxName = OLMArchiveImporter.extractMailboxName(fromArchivePath: zipEntry.name)
@@ -619,7 +619,7 @@ final class OLMArchiveImporter {
                 receivedDate: receivedDate,
                 attachmentCount: attachments.count
             )
-            return LoadedLocalEmail(meta: meta, document: doc)
+            return LoadedLocalMessage(meta: meta, document: doc)
         }
     }
 

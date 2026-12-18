@@ -11,7 +11,7 @@ struct MIMEAttachment {
     let isLikelyPartial: Bool
 }
 
-struct ParsedEmailDocument {
+struct ParsedMailDocument {
     let subject: String
     let from: String
     let to: String
@@ -31,7 +31,7 @@ enum MIMEParser {
         let isLikelyPartial: Bool
     }
 
-    static func parse(rawSource: String, fallbackSubject: String, fallbackSender: String, fallbackDate: Date) -> ParsedEmailDocument {
+    static func parse(rawSource: String, fallbackSubject: String, fallbackSender: String, fallbackDate: Date) -> ParsedMailDocument {
         let normalized = rawSource.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let (headers, body) = splitHeadersAndBody(normalized)
 
@@ -98,7 +98,7 @@ enum MIMEParser {
         let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
         let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
 
-        return ParsedEmailDocument(
+        return ParsedMailDocument(
             subject: subject,
             from: from,
             to: to,
@@ -118,7 +118,7 @@ enum MIMEParser {
         date: Date,
         plainBody: String,
         notice: String? = nil
-    ) -> ParsedEmailDocument {
+    ) -> ParsedMailDocument {
         let df = DateFormatter()
         df.dateStyle = .medium
         df.timeStyle = .medium
@@ -135,7 +135,7 @@ enum MIMEParser {
         let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
         let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
 
-        return ParsedEmailDocument(
+        return ParsedMailDocument(
             subject: subject,
             from: from,
             to: to,
@@ -157,7 +157,7 @@ enum MIMEParser {
         plainBody rawPlain: String?,
         cidMap: [String: String],
         attachments: [MIMEAttachment]
-    ) -> ParsedEmailDocument {
+    ) -> ParsedMailDocument {
         let df = DateFormatter()
         df.dateStyle = .medium
         df.timeStyle = .medium
@@ -178,7 +178,7 @@ enum MIMEParser {
         let headerBlock = buildHeaderBannerHTML(subject: subject, from: from, to: to, cc: cc, date: dateStr)
         let fullHTML = assemblePrintableHTML(headerBlock: headerBlock, bodyHTML: bodyHTML)
 
-        return ParsedEmailDocument(
+        return ParsedMailDocument(
             subject: subject,
             from: from,
             to: to,
@@ -195,12 +195,12 @@ enum MIMEParser {
         let (headers, _) = splitHeadersAndBody(normalized)
         let subject = decodeRFC2047(headers["subject"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let from = decodeRFC2047(headers["from"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let date = (headers["date"]).flatMap { parseEmailDate($0) }
+        let date = (headers["date"]).flatMap { parseMessageDate($0) }
         return (subject, from, date)
     }
 
     /// Parses common RFC 5322 and ISO-8601 email Date header values.
-    static func parseEmailDate(_ raw: String) -> Date? {
+    static func parseMessageDate(_ raw: String) -> Date? {
         var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
         // Strip optional parenthesized timezone comments like "(CET)" or "(UTC)"

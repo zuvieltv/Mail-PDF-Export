@@ -1673,7 +1673,7 @@ final class MainController: NSObject, NSWindowDelegate {
                     }
                     return
                 }
-                let files = EMLFolderImporter.discoverEmailFiles(in: folderURL)
+                let files = EMLFolderImporter.discoverMessageFiles(in: folderURL)
                 DispatchQueue.main.async {
                     self.selectedCountLabel.stringValue = "Emails in .eml folder: \(files.count)"
                 }
@@ -1711,7 +1711,7 @@ final class MainController: NSObject, NSWindowDelegate {
                 return
             }
 
-            func buildSamples(from loaded: [LoadedLocalEmail]) -> [NamingPreviewSample] {
+            func buildSamples(from loaded: [LoadedLocalMessage]) -> [NamingPreviewSample] {
                 var samples: [NamingPreviewSample] = []
                 for (idx, entry) in loaded.enumerated() {
                     let seq = idx + 1
@@ -1784,10 +1784,10 @@ final class MainController: NSObject, NSWindowDelegate {
 
                 case .emlFolder:
                     guard let folderURL = localURL else { completion([]); return }
-                    let files = EMLFolderImporter.discoverEmailFiles(in: folderURL).prefix(3)
-                    var loaded: [LoadedLocalEmail] = []
+                    let files = EMLFolderImporter.discoverMessageFiles(in: folderURL).prefix(3)
+                    var loaded: [LoadedLocalMessage] = []
                     for (i, f) in files.enumerated() {
-                        if let item = try? EMLFolderImporter.loadEmail(from: f, rootFolderURL: folderURL, index: i + 1) {
+                        if let item = try? EMLFolderImporter.loadMessage(from: f, rootFolderURL: folderURL, index: i + 1) {
                             loaded.append(item)
                         }
                     }
@@ -1796,9 +1796,9 @@ final class MainController: NSObject, NSWindowDelegate {
                 case .olmArchive:
                     guard let archiveURL = localURL else { completion([]); return }
                     let importer = try OLMArchiveImporter(archiveURL: archiveURL)
-                    var loaded: [LoadedLocalEmail] = []
+                    var loaded: [LoadedLocalMessage] = []
                     for i in 0..<min(3, importer.messageEntries.count) {
-                        if let item = try? importer.loadEmail(at: i) {
+                        if let item = try? importer.loadMessage(at: i) {
                             loaded.append(item)
                         }
                     }
@@ -2256,7 +2256,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let totalCount: Int
 
         if sourceMode == .emlFolder {
-            emlFiles = EMLFolderImporter.discoverEmailFiles(in: sourceURL)
+            emlFiles = EMLFolderImporter.discoverMessageFiles(in: sourceURL)
             totalCount = emlFiles.count
         } else {
             do {
@@ -2325,12 +2325,12 @@ final class MainController: NSObject, NSWindowDelegate {
             }
 
             autoreleasepool {
-                let loaded: LoadedLocalEmail
+                let loaded: LoadedLocalMessage
                 do {
                     if sourceMode == .emlFolder {
-                        loaded = try EMLFolderImporter.loadEmail(from: emlFiles[offset], rootFolderURL: sourceURL, index: mailNum)
+                        loaded = try EMLFolderImporter.loadMessage(from: emlFiles[offset], rootFolderURL: sourceURL, index: mailNum)
                     } else if let imp = olmImporter {
-                        loaded = try imp.loadEmail(at: offset)
+                        loaded = try imp.loadMessage(at: offset)
                     } else {
                         return
                     }
@@ -2694,7 +2694,7 @@ final class MainController: NSObject, NSWindowDelegate {
                 let pdfURL = mailDestURL.appendingPathComponent(pdfFileName)
 
                 var exportedURLs: [URL] = []
-                var parsedMIME: ParsedEmailDocument? = nil
+                var parsedMIME: ParsedMailDocument? = nil
 
                 // 1) Export Mail itself as PDF (HTML-to-PDF or Apple Mail Native Print)
                 if pdfMode == .htmlToPdf {
