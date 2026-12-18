@@ -71,6 +71,12 @@ enum MIMEParser {
                 }
                 bodyHTML = bodyHTML.replacingOccurrences(of: "cid:\(cid)", with: dataURL, options: .caseInsensitive)
             }
+            // Also detect cid: references for un-downloaded .partial.emlx inline images
+            for raw in rawAttachments {
+                if let cid = raw.contentID, lowerHTML.contains("cid:\(cid.lowercased())") {
+                    usedCIDs.insert(cid.lowercased())
+                }
+            }
             bodyHTML = sanitizeHTMLForOfflinePDF(bodyHTML)
         } else if let firstPlain = plainParts.first {
             let escaped = escapeHTML(firstPlain)
@@ -85,7 +91,8 @@ enum MIMEParser {
         let finalAttachments: [MIMEAttachment] = rawAttachments.map { raw in
             let cidLower = raw.contentID?.lowercased()
             let referencedInHTML = cidLower.map { usedCIDs.contains($0) } ?? false
-            let inlineImage = raw.mimeType.hasPrefix("image/") && (referencedInHTML || (raw.contentID != nil && raw.isInlineDisposition))
+            let likelyInlineSig = raw.mimeType.hasPrefix("image/") && Self.isLikelyInlineSignatureImageName(raw.filename) && (raw.isInlineDisposition || raw.contentID != nil)
+            let inlineImage = raw.mimeType.hasPrefix("image/") && (referencedInHTML || (raw.contentID != nil && raw.isInlineDisposition) || likelyInlineSig)
             return MIMEAttachment(
                 filename: raw.filename,
                 mimeType: raw.mimeType,
@@ -187,6 +194,19 @@ enum MIMEParser {
             htmlBody: fullHTML,
             attachments: attachments
         )
+    }
+
+    /// Identifies common Outlook/Apple Mail auto-generated inline signature image names (e.g. `image001.jpg`, `image002.png`).
+    /// Never matches camera photos like `IMG_2615.jpg` or real named image attachments.
+    static func isLikelyInlineSignatureImageName(_ filename: String) -> Bool {
+        let lower = filename.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard lower.hasPrefix("image") else { return false }
+        let rest = lower.dropFirst("image".count)
+        guard let dot = rest.firstIndex(of: ".") else { return false }
+        let digits = rest[..<dot]
+        let ext = rest[rest.index(after: dot)...]
+        guard (2...4).contains(digits.count), digits.allSatisfy({ $0.isNumber }) else { return false }
+        return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "bmp"
     }
 
     /// Quick header-only metadata extraction for .eml files (avoids decoding multi-MB bodies during folder scan).

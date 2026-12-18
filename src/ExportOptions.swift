@@ -64,17 +64,19 @@ struct ExportOptionsConfig: Codable, Equatable {
     var ocrMode: PDFOCRMode = .off
     var skipInlineImages: Bool = true
     var preserveSourceFolderStructure: Bool = true
+    var skipAlreadyExported: Bool = true
 
     static let defaultOptions = ExportOptionsConfig(
         sourceMode: .appleMail,
         pdfMode: .appleMailNative,
         ocrMode: .off,
         skipInlineImages: true,
-        preserveSourceFolderStructure: true
+        preserveSourceFolderStructure: true,
+        skipAlreadyExported: true
     )
 
     enum CodingKeys: String, CodingKey {
-        case sourceMode, pdfMode, ocrMode, skipInlineImages, preserveSourceFolderStructure
+        case sourceMode, pdfMode, ocrMode, skipInlineImages, preserveSourceFolderStructure, skipAlreadyExported
     }
 
     init(
@@ -82,13 +84,15 @@ struct ExportOptionsConfig: Codable, Equatable {
         pdfMode: PDFExportMode = .appleMailNative,
         ocrMode: PDFOCRMode = .off,
         skipInlineImages: Bool = true,
-        preserveSourceFolderStructure: Bool = true
+        preserveSourceFolderStructure: Bool = true,
+        skipAlreadyExported: Bool = true
     ) {
         self.sourceMode = sourceMode
         self.pdfMode = pdfMode
         self.ocrMode = ocrMode
         self.skipInlineImages = skipInlineImages
         self.preserveSourceFolderStructure = preserveSourceFolderStructure
+        self.skipAlreadyExported = skipAlreadyExported
     }
 
     init(from decoder: Decoder) throws {
@@ -98,5 +102,6 @@ struct ExportOptionsConfig: Codable, Equatable {
         ocrMode = (try? c.decode(PDFOCRMode.self, forKey: .ocrMode)) ?? .off
         skipInlineImages = (try? c.decode(Bool.self, forKey: .skipInlineImages)) ?? true
         preserveSourceFolderStructure = (try? c.decode(Bool.self, forKey: .preserveSourceFolderStructure)) ?? true
+        skipAlreadyExported = (try? c.decode(Bool.self, forKey: .skipAlreadyExported)) ?? true
     }
 }

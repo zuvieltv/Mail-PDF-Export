@@ -255,12 +255,15 @@ if let mailLibDir = ProcessInfo.processInfo.environment["MPE_TEST_MAILLIB_DIR"] 
 
         // Find the .partial.emlx message inside INBOX/Projekte and verify external Attachments/42/2/Vertrag.pdf merge
         if let projPair = selectedPairs.first(where: { $0.node.displayName == "Projekte" }) {
-            let loadedPartial = try! MailLibraryImporter.loadMessage(node: projPair.node, ref: projPair.ref, allowedRootPath: effRoot.path, index: 1)
+            let loadedPartial = try! MailLibraryImporter.loadMessage(node: projPair.node, ref: projPair.ref, allowedRootPath: effRoot.path, index: 1, skipInlineImages: true)
             check(loadedPartial.meta.subject == "Projektvertrag 2026", "MailLibraryImporter parses .partial.emlx subject")
             check(loadedPartial.relativeFolderPath == ["owner@firma.de", "INBOX", "Projekte"], "MailLibraryImporter preserves exact Account/Inbox/Subfolder hierarchy")
             let mergedPDF = loadedPartial.document.attachments.first { $0.filename == "Vertrag.pdf" }
             check(mergedPDF != nil && String(data: mergedPDF!.data, encoding: .ascii) == "%PDF-1.7-EXTERNAL\n", "MailLibraryImporter merges .partial.emlx with sibling Attachments/<id>/ bytes")
+            let migratedPDF = loadedPartial.document.attachments.first { $0.filename == "Günther Förg.pdf" }
+            check(migratedPDF != nil && String(data: migratedPDF!.data, encoding: .ascii) == "%PDF-1.7-MIGRATED\n", "MailLibraryImporter finds ancestor Data/Attachments/<id>/ & matches diacritic-folded filenames")
             check(loadedPartial.missingLocalAttachments.contains("NotDownloaded.pdf"), "MailLibraryImporter reports un-downloaded IMAP attachment stub cleanly")
+            check(!loadedPartial.missingLocalAttachments.contains("image001.jpg"), "MailLibraryImporter suppresses un-downloaded inline signature stub (image001.jpg) when skipInlineImages=true")
         } else {
             check(false, "Expected nested Projekte mailbox under INBOX")
         }
@@ -268,6 +271,24 @@ if let mailLibDir = ProcessInfo.processInfo.environment["MPE_TEST_MAILLIB_DIR"] 
         check(false, "Expected readable Mail Library fixture")
     }
 }
+
+// 10) Inline signature heuristic, ExportResumeStore & ExportStats separation
+check(MIMEParser.isLikelyInlineSignatureImageName("image001.jpg"), "isLikelyInlineSignatureImageName matches Outlook image001.jpg")
+check(MIMEParser.isLikelyInlineSignatureImageName("image004.PNG"), "isLikelyInlineSignatureImageName matches image004.PNG")
+check(!MIMEParser.isLikelyInlineSignatureImageName("IMG_2615.jpg"), "isLikelyInlineSignatureImageName never skips camera photo IMG_2615.jpg")
+check(!MIMEParser.isLikelyInlineSignatureImageName("Rechnung.pdf"), "isLikelyInlineSignatureImageName ignores PDFs")
+
+let resumeTmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("mpe_resume_\(UUID().uuidString)", isDirectory: true)
+try! FileManager.default.createDirectory(at: resumeTmpDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: resumeTmpDir) }
+let resumeA = ExportResumeStore(destinationURL: resumeTmpDir)
+resumeA.markCompleted("maillib|owner@firma.de/INBOX|emlx:42")
+let resumeB = ExportResumeStore(destinationURL: resumeTmpDir)
+check(resumeB.contains("maillib|owner@firma.de/INBOX|emlx:42") && !resumeB.contains("maillib|owner@firma.de/INBOX|emlx:99"), "ExportResumeStore persists and reloads completed keys cleanly")
+
+var st = ExportStats()
+st.okPdf = 100; st.okAttach = 12; st.ocrCount = 5; st.skippedCount = 50; st.missingLocalCount = 7; st.errCount = 0
+check(st.formattedSummary.contains("Skipped: 50") && st.formattedSummary.contains("Not on disk: 7") && st.formattedSummary.contains("Errors: 0"), "ExportStats separates Skipped & Not on disk from real Errors")
 
 if let classicMboxDir = ProcessInfo.processInfo.environment["MPE_TEST_CLASSIC_MBOX"] {
     let mboxURL = URL(fileURLWithPath: classicMboxDir, isDirectory: true)
@@ -383,14 +404,20 @@ partial_raw = (
     "Subject: Projektvertrag 2026\r\n"
     "MIME-Version: 1.0\r\n"
     "Content-Type: multipart/mixed; boundary=\"PB\"\r\n\r\n"
-    "--PB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Anbei der Vertrag.</p>\r\n"
+    "--PB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Anbei der Vertrag.<img src=\"cid:image001.jpg@01D5\"></p>\r\n"
+    "--PB\r\nContent-Type: image/jpeg; name=\"image001.jpg\"\r\nContent-ID: <image001.jpg@01D5>\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
     "--PB\r\nContent-Type: application/pdf; name=\"Vertrag.pdf\"\r\nContent-Disposition: attachment; filename=\"Vertrag.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
+    "--PB\r\nContent-Type: application/pdf; name=\"=?UTF-8?Q?G=C3=BCnther_F=C3=B6rg.pdf?=\"\r\nContent-Disposition: attachment; filename=\"=?UTF-8?Q?G=C3=BCnther_F=C3=B6rg.pdf?=\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
     "--PB\r\nContent-Type: application/pdf; name=\"NotDownloaded.pdf\"\r\nContent-Disposition: attachment; filename=\"NotDownloaded.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
     "--PB--\r\n"
 )
 write_emlx(os.path.join(proj_msgs, "42.partial.emlx"), partial_raw)
 with open(os.path.join(proj_atts, "Vertrag.pdf"), "wb") as f:
     f.write(b"%PDF-1.7-EXTERNAL\n")
+migrated_atts = os.path.join(maillib_dir, "V11", acct_uuid, "INBOX.mbox", "Projekte.mbox", "DATA-UUID", "Data", "Attachments", "42", "3")
+os.makedirs(migrated_atts, exist_ok=True)
+with open(os.path.join(migrated_atts, "Gunther Forg.pdf"), "wb") as f:
+    f.write(b"%PDF-1.7-MIGRATED\n")
 
 classic_mbox_bundle = os.path.join(os.path.dirname(olm_path), "ExportedArchive.mbox")
 os.makedirs(classic_mbox_bundle, exist_ok=True)

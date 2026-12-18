@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v3.1) — Quick Start Guide & Help
+Mail-PDF-Export (v3.2) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports emails and attachments as searchable, organized PDFs from:
@@ -123,7 +123,25 @@ struct ExportStats {
     var okPdf: Int = 0
     var okAttach: Int = 0
     var ocrCount: Int = 0
+    var skippedCount: Int = 0
+    var missingLocalCount: Int = 0
     var errCount: Int = 0
+
+    var formattedSummary: String {
+        var parts = [
+            "PDFs: \(okPdf)",
+            "Attachments: \(okAttach)",
+            "OCR: \(ocrCount)"
+        ]
+        if skippedCount > 0 {
+            parts.append("Skipped: \(skippedCount)")
+        }
+        if missingLocalCount > 0 {
+            parts.append("Not on disk: \(missingLocalCount)")
+        }
+        parts.append("Errors: \(errCount)")
+        return parts.joined(separator: "   •   ")
+    }
 }
 
 // MARK: - Clipboard Backup / Restore
@@ -1293,12 +1311,14 @@ final class MainController: NSObject, NSWindowDelegate {
     private let namingButton = NSButton(title: "File Naming…", target: nil, action: nil)
     private let subfolderPopup = NSPopUpButton()
     private let preserveFolderStructureCheckbox = NSButton(checkboxWithTitle: "Preserve original folder structure (Inbox / Sent / subfolders)", target: nil, action: nil)
+    private let skipAlreadyExportedCheckbox = NSButton(checkboxWithTitle: "Skip already-exported emails (resume interrupted exports)", target: nil, action: nil)
     private let pdfModePopup = NSPopUpButton()
     private let ocrModePopup = NSPopUpButton()
     private let skipInlineImagesCheckbox = NSButton(checkboxWithTitle: "Skip inline signature images (cid:) as separate attachments", target: nil, action: nil)
     weak var sourceModeMenuRef: NSMenu?
     weak var subfolderMenuRef: NSMenu?
     weak var preserveFolderStructureMenuRef: NSMenuItem?
+    weak var skipAlreadyExportedMenuRef: NSMenuItem?
     weak var pdfModeMenuRef: NSMenu?
     weak var ocrModeMenuRef: NSMenu?
     weak var skipInlineMenuRef: NSMenuItem?
@@ -1343,6 +1363,7 @@ final class MainController: NSObject, NSWindowDelegate {
         return df
     }()
     private let logFormatterLock = NSLock()
+    private var logLineCount = 0
 
     private var activeLocalSourceURL: URL? {
         switch namingConfig.exportOptions.sourceMode {
@@ -1409,7 +1430,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 3.1  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 3.2  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -1576,11 +1597,15 @@ final class MainController: NSObject, NSWindowDelegate {
         preserveFolderStructureCheckbox.action = #selector(preserveFolderStructureToggled)
         preserveFolderStructureCheckbox.font = NSFont.systemFont(ofSize: 12)
 
+        skipAlreadyExportedCheckbox.target = self
+        skipAlreadyExportedCheckbox.action = #selector(skipAlreadyExportedToggled)
+        skipAlreadyExportedCheckbox.font = NSFont.systemFont(ofSize: 12)
+
         skipInlineImagesCheckbox.target = self
         skipInlineImagesCheckbox.action = #selector(skipInlineImagesToggled)
         skipInlineImagesCheckbox.font = NSFont.systemFont(ofSize: 12)
 
-        let configStack = NSStackView(views: [sourceModeRow, sourcePathRow, divider0, folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, preserveFolderStructureCheckbox, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
+        let configStack = NSStackView(views: [sourceModeRow, sourcePathRow, divider0, folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, preserveFolderStructureCheckbox, skipAlreadyExportedCheckbox, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
         configStack.orientation = .vertical
         configStack.alignment = .leading
         configStack.spacing = 6
@@ -1854,11 +1879,14 @@ final class MainController: NSObject, NSWindowDelegate {
             }
         }
         preserveFolderStructureCheckbox.state = namingConfig.exportOptions.preserveSourceFolderStructure ? .on : .off
+        skipAlreadyExportedCheckbox.state = namingConfig.exportOptions.skipAlreadyExported ? .on : .off
         skipInlineImagesCheckbox.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
         let running = readIsExporting()
         pdfModePopup.isEnabled = !running && !isLocal
         preserveFolderStructureCheckbox.isEnabled = !running && isLocal
         preserveFolderStructureMenuRef?.state = namingConfig.exportOptions.preserveSourceFolderStructure ? .on : .off
+        skipAlreadyExportedCheckbox.isEnabled = !running && isLocal
+        skipAlreadyExportedMenuRef?.state = namingConfig.exportOptions.skipAlreadyExported ? .on : .off
         skipInlineImagesCheckbox.isEnabled = !running && (isLocal || namingConfig.exportOptions.pdfMode == .htmlToPdf)
         skipInlineMenuRef?.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
         updateSourceUI()
@@ -1881,6 +1909,7 @@ final class MainController: NSObject, NSWindowDelegate {
         namingButton.isEnabled = !running
         subfolderPopup.isEnabled = !running
         preserveFolderStructureCheckbox.isEnabled = !running && isLocal
+        skipAlreadyExportedCheckbox.isEnabled = !running && isLocal
         pdfModePopup.isEnabled = !running && !isLocal
         ocrModePopup.isEnabled = !running
         skipInlineImagesCheckbox.isEnabled = !running && (isLocal || namingConfig.exportOptions.pdfMode == .htmlToPdf)
@@ -1907,14 +1936,32 @@ final class MainController: NSObject, NSWindowDelegate {
         logFormatterLock.unlock()
         let line = "[\(ts)] \(message)\n"
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.logTextView.textStorage?.append(NSAttributedString(
+            guard let self = self, let storage = self.logTextView.textStorage else { return }
+            storage.append(NSAttributedString(
                 string: line,
                 attributes: [
                     .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
                     .foregroundColor: NSColor.labelColor
                 ]
             ))
+            self.logLineCount += 1
+            // Cap in-memory UI log to ~2,000 lines so 140,000+ email exports stay fast & low-RAM
+            if self.logLineCount > 2400 {
+                let fullStr = storage.string as NSString
+                var cutOffset = 0
+                var removed = 0
+                let targetRemove = 600
+                while removed < targetRemove && cutOffset < fullStr.length {
+                    let nl = fullStr.range(of: "\n", options: [], range: NSRange(location: cutOffset, length: fullStr.length - cutOffset))
+                    if nl.location == NSNotFound { break }
+                    cutOffset = nl.location + 1
+                    removed += 1
+                }
+                if cutOffset > 0 && cutOffset < fullStr.length {
+                    storage.deleteCharacters(in: NSRange(location: 0, length: cutOffset))
+                    self.logLineCount = max(0, self.logLineCount - removed)
+                }
+            }
             self.logTextView.scrollToEndOfDocument(nil)
         }
     }
@@ -2379,6 +2426,22 @@ final class MainController: NSObject, NSWindowDelegate {
         appendLog("Preserve original folder structure: \(namingConfig.exportOptions.preserveSourceFolderStructure ? "On" : "Off")")
     }
 
+    @objc func skipAlreadyExportedToggled() {
+        guard !readIsExporting() else { return }
+        namingConfig.exportOptions.skipAlreadyExported = (skipAlreadyExportedCheckbox.state == .on)
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Skip already-exported emails (resume): \(namingConfig.exportOptions.skipAlreadyExported ? "On" : "Off")")
+    }
+
+    @objc func toggleSkipAlreadyExportedFromMenu() {
+        guard !readIsExporting() else { return }
+        namingConfig.exportOptions.skipAlreadyExported.toggle()
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Skip already-exported emails (resume): \(namingConfig.exportOptions.skipAlreadyExported ? "On" : "Off")")
+    }
+
     @objc func skipInlineImagesToggled() {
         guard !readIsExporting() else { return }
         namingConfig.exportOptions.skipInlineImages = (skipInlineImagesCheckbox.state == .on)
@@ -2657,6 +2720,7 @@ final class MainController: NSObject, NSWindowDelegate {
         var stats = ExportStats()
         var abortedByUser = false
         var errorRecords: [String] = []
+        var missingLocalRecords: [String] = []
 
         let shortDateFmt = DateFormatter()
         shortDateFmt.dateFormat = "yyyy-MM-dd"
@@ -2665,6 +2729,12 @@ final class MainController: NSObject, NSWindowDelegate {
             stats.errCount += 1
             errorRecords.append(message)
             appendLog(message)
+        }
+
+        func recordMissingLocalAttachment(_ message: String) {
+            stats.missingLocalCount += 1
+            missingLocalRecords.append(message)
+            appendLog("[Not on disk] \(message)")
         }
 
         func runOCROnPDF(url: URL, relPath: String, contextLabel: String) {
@@ -2683,21 +2753,40 @@ final class MainController: NSObject, NSWindowDelegate {
         }
 
         defer {
+            let tsFmt = DateFormatter()
+            tsFmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+            let nowStamp = tsFmt.string(from: Date())
             var errorReportPath: String?
+            var missingReportPath: String?
+
             if !errorRecords.isEmpty {
-                let tsFmt = DateFormatter()
-                tsFmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-                let reportName = "export_errors_\(tsFmt.string(from: Date())).txt"
+                let reportName = "export_errors_\(nowStamp).txt"
                 let reportURL = destURL.appendingPathComponent(reportName)
                 let header = """
-                Mail-PDF-Export Error Report (\(tsFmt.string(from: Date())))
+                Mail-PDF-Export Error Report (\(nowStamp))
                 Source: \(sourceMode.displayName) (\(sourceURL.path))
-                Processed: \(stats.processed) of \(stats.total) | PDFs: \(stats.okPdf) | Attachments: \(stats.okAttach) | OCR: \(stats.ocrCount) | Errors: \(stats.errCount)
+                Processed: \(stats.processed) of \(stats.total) | PDFs: \(stats.okPdf) | Attachments: \(stats.okAttach) | OCR: \(stats.ocrCount) | Skipped: \(stats.skippedCount) | Not on disk: \(stats.missingLocalCount) | Errors: \(stats.errCount)
                 --------------------------------------------------------------------------------
                 """
                 let reportBody = header + "\n" + errorRecords.joined(separator: "\n") + "\n"
                 if (try? reportBody.write(to: reportURL, atomically: true, encoding: .utf8)) != nil {
                     errorReportPath = reportName
+                }
+            }
+
+            if !missingLocalRecords.isEmpty {
+                let reportName = "missing_local_attachments_\(nowStamp).txt"
+                let reportURL = destURL.appendingPathComponent(reportName)
+                let header = """
+                Mail-PDF-Export — Attachments Not Downloaded Locally in Apple Mail (\(nowStamp))
+                Source: \(sourceMode.displayName) (\(sourceURL.path))
+                Note: The email PDFs themselves were exported cleanly. These IMAP attachments were not stored locally on disk (e.g. Apple Mail "Download Attachments: Recent").
+                Total not on disk: \(stats.missingLocalCount)
+                --------------------------------------------------------------------------------
+                """
+                let reportBody = header + "\n" + missingLocalRecords.joined(separator: "\n") + "\n"
+                if (try? reportBody.write(to: reportURL, atomically: true, encoding: .utf8)) != nil {
+                    missingReportPath = reportName
                 }
             }
 
@@ -2715,15 +2804,20 @@ final class MainController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async {
                 self.window.level = .normal
                 self.updateButtonStates()
+                self.statsLabel.stringValue = stats.formattedSummary
                 if let reportName = errorReportPath {
                     self.appendLog("Saved error report: \(reportName)")
                 }
+                if let missingName = missingReportPath {
+                    self.appendLog("Saved list of attachments not on disk: \(missingName)")
+                }
+                let summaryParts = "\(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.skippedCount) skipped, \(stats.missingLocalCount) not on disk, \(stats.errCount) errors"
                 if wasCancelled || abortedByUser {
                     self.statusLabel.stringValue = "Export stopped early (\(stats.processed) of \(stats.total) emails processed)."
-                    self.appendLog("Stopped early: \(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors.")
+                    self.appendLog("Stopped early: \(summaryParts).")
                 } else if stats.total > 0 {
-                    self.statusLabel.stringValue = "Export complete (\(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors)."
-                    self.appendLog("Export complete: \(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.errCount) errors.")
+                    self.statusLabel.stringValue = "Export complete (\(summaryParts))."
+                    self.appendLog("Export complete: \(summaryParts).")
                 }
                 self.refreshSelectionCount()
                 NSApp.activate(ignoringOtherApps: true)
@@ -2805,12 +2899,19 @@ final class MainController: NSObject, NSWindowDelegate {
         let ocrMode = namingConfig.exportOptions.ocrMode
         let skipInline = namingConfig.exportOptions.skipInlineImages
         let preserveStructure = namingConfig.exportOptions.preserveSourceFolderStructure
+        let skipExisting = namingConfig.exportOptions.skipAlreadyExported
+        let resumeStore = ExportResumeStore(destinationURL: destURL)
+        if skipExisting && !resumeStore.completedKeys.isEmpty {
+            appendLog("Resume active: \(resumeStore.completedKeys.count) already-exported email(s) found in _export_resume.txt.")
+        }
         let sourceTag: String
         switch sourceMode {
         case .appleMailLibrary: sourceTag = "MailLib"
         case .olmArchive: sourceTag = "OLM"
         default: sourceTag = "EML"
         }
+
+        let sourceRootStd = sourceURL.standardizedFileURL.path
 
         for offset in 0..<totalCount {
             let mailNum = offset + 1
@@ -2841,6 +2942,36 @@ final class MainController: NSObject, NSWindowDelegate {
                 Thread.sleep(forTimeInterval: 0.15)
             }
 
+            // Compute stable resume key BEFORE loading/rendering so resumed exports skip at full speed
+            let resumeKey: String
+            if sourceMode == .appleMailLibrary {
+                let pair = libItems[offset]
+                resumeKey = "maillib|\(pair.node.relativeFolderPath.joined(separator: "/"))|\(pair.ref.stableKey)"
+            } else if sourceMode == .emlFolder {
+                let p = emlFiles[offset].standardizedFileURL.path
+                let rel = p.hasPrefix(sourceRootStd + "/") ? String(p.dropFirst(sourceRootStd.count + 1)) : emlFiles[offset].lastPathComponent
+                resumeKey = "eml|\(rel)"
+            } else {
+                resumeKey = "olm|\(olmImporter?.messageEntries[offset].archivePath ?? "\(offset)")"
+            }
+
+            if skipExisting && resumeStore.contains(resumeKey) {
+                stats.skippedCount += 1
+                stats.processed = mailNum
+                if stats.skippedCount % 250 == 0 || mailNum == totalCount {
+                    let snap = stats
+                    DispatchQueue.main.async {
+                        self.progressLabel.stringValue = "Processed: \(snap.processed) of \(snap.total)"
+                        self.progressBar.doubleValue = Double(snap.processed)
+                        self.statsLabel.stringValue = snap.formattedSummary
+                        self.statusLabel.stringValue = "Resuming — skipped \(snap.skippedCount) already-exported emails…"
+                    }
+                }
+                continue
+            }
+
+            var pdfSucceeded = false
+
             autoreleasepool {
                 let loaded: LoadedLocalMessage
                 do {
@@ -2850,7 +2981,8 @@ final class MainController: NSObject, NSWindowDelegate {
                             node: pair.node,
                             ref: pair.ref,
                             allowedRootPath: libRootPath,
-                            index: mailNum
+                            index: mailNum,
+                            skipInlineImages: skipInline
                         )
                     } else if sourceMode == .emlFolder {
                         loaded = try EMLFolderImporter.loadMessage(from: emlFiles[offset], rootFolderURL: sourceURL, index: mailNum)
@@ -2931,6 +3063,7 @@ final class MainController: NSObject, NSWindowDelegate {
                 do {
                     try HTMLToPDFExporter.renderHTMLToPDF(html: parsed.htmlBody, destinationURL: pdfURL)
                     stats.okPdf += 1
+                    pdfSucceeded = true
                     exportedURLs.append(pdfURL)
                     appendLog("Saved PDF (\(sourceTag)): \(relSubPrefix)\(pdfFileName)")
 
@@ -2978,9 +3111,9 @@ final class MainController: NSObject, NSWindowDelegate {
                     }
                 }
 
-                // 3) Report any IMAP attachments that were not downloaded locally by Apple Mail
+                // 3) Record any IMAP attachments that were not downloaded locally by Apple Mail (separate from real errors)
                 for missingName in loaded.missingLocalAttachments {
-                    recordError("Attachment not downloaded locally in Apple Mail (\(tag)): \(missingName)")
+                    recordMissingLocalAttachment("\(tag): \(missingName)")
                 }
 
                 // 4) Apply unified email received date/time to Mail PDF + all attachments
@@ -2989,12 +3122,16 @@ final class MainController: NSObject, NSWindowDelegate {
                 }
             }
 
+            if pdfSucceeded {
+                resumeStore.markCompleted(resumeKey)
+            }
+
             stats.processed = mailNum
             let snap = stats
             DispatchQueue.main.async {
                 self.progressLabel.stringValue = "Processed: \(snap.processed) of \(snap.total)"
                 self.progressBar.doubleValue = Double(snap.processed)
-                self.statsLabel.stringValue = "PDFs: \(snap.okPdf)   •   Attachments: \(snap.okAttach)   •   OCR: \(snap.ocrCount)   •   Errors: \(snap.errCount)"
+                self.statsLabel.stringValue = snap.formattedSummary
             }
         }
     }
@@ -3580,6 +3717,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         preserveStructItem.state = savedCfg.exportOptions.preserveSourceFolderStructure ? .on : .off
         controller.preserveFolderStructureMenuRef = preserveStructItem
         flowMenu.addItem(preserveStructItem)
+
+        let skipResumeItem = NSMenuItem(
+            title: "Skip Already-Exported Emails (Resume)",
+            action: #selector(MainController.toggleSkipAlreadyExportedFromMenu),
+            keyEquivalent: ""
+        )
+        skipResumeItem.target = controller
+        skipResumeItem.state = savedCfg.exportOptions.skipAlreadyExported ? .on : .off
+        controller.skipAlreadyExportedMenuRef = skipResumeItem
+        flowMenu.addItem(skipResumeItem)
 
         let skipInlineItem = NSMenuItem(
             title: "Skip Inline Signature Images (cid:)",

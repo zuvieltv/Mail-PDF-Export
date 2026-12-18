@@ -35,6 +35,56 @@ enum MailLibraryMessageRef {
             return "\(url.lastPathComponent)#\(idx + 1)"
         }
     }
+
+    var stableKey: String {
+        switch self {
+        case .emlxFile(_, _, let numericID):
+            return "emlx:\(numericID)"
+        case .mboxSlice(_, let offset, _, let idx):
+            return "mbox:\(idx):\(offset)"
+        }
+    }
+}
+
+// MARK: - Fast Append-Only Export Resume Store (_export_resume.txt)
+
+final class ExportResumeStore {
+    let fileURL: URL
+    private(set) var completedKeys: Set<String> = []
+
+    init(destinationURL: URL) {
+        self.fileURL = destinationURL.appendingPathComponent("_export_resume.txt", isDirectory: false)
+        reload()
+    }
+
+    func reload() {
+        completedKeys.removeAll()
+        guard let raw = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                completedKeys.insert(trimmed)
+            }
+        }
+    }
+
+    func contains(_ key: String) -> Bool {
+        completedKeys.contains(key)
+    }
+
+    func markCompleted(_ key: String) {
+        guard !key.isEmpty, !completedKeys.contains(key) else { return }
+        completedKeys.insert(key)
+        guard let lineData = "\(key)\n".data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: fileURL.path),
+           let fh = try? FileHandle(forWritingTo: fileURL) {
+            defer { try? fh.close() }
+            _ = try? fh.seekToEnd()
+            try? fh.write(contentsOf: lineData)
+        } else {
+            try? lineData.write(to: fileURL, options: .atomic)
+        }
+    }
 }
 
 final class MailLibraryNode {
@@ -528,7 +578,8 @@ enum MailLibraryImporter {
         node: MailLibraryNode,
         ref: MailLibraryMessageRef,
         allowedRootPath: String,
-        index: Int
+        index: Int,
+        skipInlineImages: Bool = true
     ) throws -> LoadedLocalMessage {
         switch ref {
         case .emlxFile(let fileURL, let isPartial, let numericID):
@@ -558,7 +609,8 @@ enum MailLibraryImporter {
                     emlxURL: fileURL,
                     messageNumericID: numericID,
                     document: parsedDoc,
-                    allowedRootPath: allowedRootPath
+                    allowedRootPath: allowedRootPath,
+                    skipInlineImages: skipInlineImages
                 )
                 parsedDoc = merged.document
                 missingLocal = merged.missingLocalAttachments
@@ -625,24 +677,38 @@ enum MailLibraryImporter {
         }
     }
 
-    /// Locates Apple Mail's sibling `Attachments/<numericID>/<part>/<filename>` files for a `.partial.emlx`
-    /// and merges their real binary payloads into the parsed MIME document (both downloadable attachments & inline CID images).
+    /// Locates Apple Mail's external `Attachments/<numericID>/<part>/<filename>` files for a `.partial.emlx`
+    /// across both standard sibling bucket directories and migrated ancestor `Attachments/` directories,
+    /// then merges their real binary payloads into the parsed MIME document.
     static func mergeExternalAppleMailAttachments(
         emlxURL: URL,
         messageNumericID: String,
         document: ParsedMailDocument,
-        allowedRootPath: String
+        allowedRootPath: String,
+        skipInlineImages: Bool = true
     ) -> (document: ParsedMailDocument, missingLocalAttachments: [String]) {
         let fm = FileManager.default
-        // Standard layout: .../Data/0/1/Messages/12345.partial.emlx -> .../Data/0/1/Attachments/12345/
-        let messagesDir = emlxURL.deletingLastPathComponent()
-        let parentDir = messagesDir.deletingLastPathComponent()
-        let attachmentsDir = parentDir
-            .appendingPathComponent("Attachments", isDirectory: true)
-            .appendingPathComponent(messageNumericID, isDirectory: true)
+        // Check sibling Attachments/<id>/ first, then walk up to the .mbox boundary (covers migrated Data/Attachments/ & <UUID>/Attachments/)
+        var candidateAttachmentDirs: [URL] = []
+        var cursorDir = emlxURL.deletingLastPathComponent().deletingLastPathComponent()
+        for _ in 0..<5 {
+            let candidate = cursorDir
+                .appendingPathComponent("Attachments", isDirectory: true)
+                .appendingPathComponent(messageNumericID, isDirectory: true)
+            if isContained(candidate, withinRootPath: allowedRootPath) {
+                candidateAttachmentDirs.append(candidate)
+            }
+            if cursorDir.pathExtension.lowercased() == "mbox" || cursorDir.standardizedFileURL.path == URL(fileURLWithPath: allowedRootPath).standardizedFileURL.path {
+                break
+            }
+            let nextUp = cursorDir.deletingLastPathComponent()
+            if nextUp.path == cursorDir.path { break }
+            cursorDir = nextUp
+        }
 
         var externalFiles: [(filename: String, data: Data, mimeType: String)] = []
-        if isContained(attachmentsDir, withinRootPath: allowedRootPath) {
+        var seenFilePaths: Set<String> = []
+        for attachmentsDir in candidateAttachmentDirs {
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: attachmentsDir.path, isDirectory: &isDir), isDir.boolValue,
                let enumerator = fm.enumerator(
@@ -659,6 +725,9 @@ enum MailLibraryImporter {
                 }
                 discoveredURLs.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
                 for url in discoveredURLs {
+                    let stdPath = url.standardizedFileURL.path
+                    guard !seenFilePaths.contains(stdPath) else { continue }
+                    seenFilePaths.insert(stdPath)
                     let fname = url.lastPathComponent
                     let lower = fname.lowercased()
                     if lower == ".ds_store" || lower == "smime.p7s" || lower == "signature.asc" {
@@ -671,19 +740,57 @@ enum MailLibraryImporter {
             }
         }
 
-        // Pair external files with stub/partial MIME attachments
+        func foldedKey(_ s: String) -> String {
+            let folded = s.precomposedStringWithCanonicalMapping
+                .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            return String(folded.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+        }
+
+        // Pair external files with stub/partial MIME attachments using 4-stage tolerant matching
         var usedExternalIndices: Set<Int> = []
         var mergedAttachments: [MIMEAttachment] = []
         var missingLocal: [String] = []
         var updatedHTML = document.htmlBody
 
+        let partialStubs = document.attachments.filter { $0.isLikelyPartial || $0.data.isEmpty }
+        var partialCountByExt: [String: Int] = [:]
+        for p in partialStubs {
+            let ext = (p.filename as NSString).pathExtension.lowercased()
+            if !ext.isEmpty { partialCountByExt[ext, default: 0] += 1 }
+        }
+
         func findExternalMatch(for stubName: String) -> Int? {
-            let targetLower = stubName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let targetSanitized = FileHardening.sanitizeName(stubName, maxLength: 200).lowercased()
+            let targetNFC = stubName.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping.lowercased()
+            let targetSanitized = FileHardening.sanitizeName(stubName, maxLength: 200).precomposedStringWithCanonicalMapping.lowercased()
+            let targetFolded = foldedKey(stubName)
+            let targetExt = (stubName as NSString).pathExtension.lowercased()
+
+            // Stage 1: Exact NFC case-insensitive match
             for (idx, ext) in externalFiles.enumerated() where !usedExternalIndices.contains(idx) {
-                let extLower = ext.filename.lowercased()
-                if extLower == targetLower || extLower == targetSanitized {
+                if ext.filename.precomposedStringWithCanonicalMapping.lowercased() == targetNFC {
                     return idx
+                }
+            }
+            // Stage 2: Sanitized name match
+            for (idx, ext) in externalFiles.enumerated() where !usedExternalIndices.contains(idx) {
+                let extSan = FileHardening.sanitizeName(ext.filename, maxLength: 200).precomposedStringWithCanonicalMapping.lowercased()
+                if !targetSanitized.isEmpty && extSan == targetSanitized {
+                    return idx
+                }
+            }
+            // Stage 3: Diacritic & punctuation folded alphanumeric match
+            if !targetFolded.isEmpty {
+                for (idx, ext) in externalFiles.enumerated() where !usedExternalIndices.contains(idx) {
+                    if foldedKey(ext.filename) == targetFolded {
+                        return idx
+                    }
+                }
+            }
+            // Stage 4: Unique same-extension fallback (when Apple Mail truncated/rewrote a filename)
+            if !targetExt.isEmpty && partialCountByExt[targetExt] == 1 {
+                let sameExt = externalFiles.enumerated().filter { !usedExternalIndices.contains($0.offset) && ($0.element.filename as NSString).pathExtension.lowercased() == targetExt }
+                if sameExt.count == 1 {
+                    return sameExt[0].offset
                 }
             }
             return nil
@@ -705,8 +812,14 @@ enum MailLibraryImporter {
                     isInlineCID: att.isInlineCID,
                     isLikelyPartial: false
                 ))
-            } else if !att.isInlineCID {
-                missingLocal.append(att.filename)
+            } else {
+                let isIgnoredInlineStub = skipInlineImages && (
+                    att.isInlineCID
+                    || (att.mimeType.hasPrefix("image/") && MIMEParser.isLikelyInlineSignatureImageName(att.filename))
+                )
+                if !isIgnoredInlineStub {
+                    missingLocal.append(att.filename)
+                }
             }
         }
 

@@ -2,6 +2,15 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [3.2] - 2026-12-18
+
+### Improved — Massive-Archive Reliability (140,000+ Emails) & Attachment Discovery
+- **Crash-Safe Resume (`Skip already-exported emails` via `_export_resume.txt`):** Local exports (Apple Mail Library, `.eml`/`.emlx` folders, and `.olm` archives) now record every exported message key in `_export_resume.txt` inside the destination folder. Stopping an export after 3,000 or 80,000 emails and restarting resumes at full speed right at the next message — with zero duplicate PDFs.
+- **Multi-Level `Attachments/` Discovery & 4-Stage Tolerant Filename Matching:** For `.partial.emlx` messages, the importer now searches both sibling `Attachments/<id>/` and ancestor `Data/Attachments/<id>/` / `<MBOX-UUID>/Attachments/<id>/` directories (covering migrated Apple Mail libraries) and pairs filenames across NFC/NFD normalization, sanitized names, diacritic-folded names, and unique same-extension fallbacks.
+- **Ignore Un-Downloaded Inline Signature Stubs (`image001.jpg`, `image002.png` …):** Detects `cid:` references even for un-downloaded `.partial.emlx` image stubs and skips auto-generated Outlook/Apple Mail inline signature images (`image001.jpg`, etc.) when *Skip inline signature images* is enabled (while never skipping real camera photos like `IMG_2615.jpg`).
+- **Separate `Not on disk` Reporting vs. Real `Errors`:** Un-downloaded IMAP attachments on backup drives (caused by Apple Mail's *"Download Attachments: Recent"* setting) are now tracked cleanly under `Not on disk:` and saved to `missing_local_attachments_YYYY-MM-DD_HH-mm-ss.txt` instead of inflating the real `Errors:` counter.
+- **UI Log Memory Cap (~2,000 Lines):** Automatically trims the oldest lines from the in-window activity log while keeping full reports on disk, ensuring constant RAM usage and smooth responsiveness over 140,000+ email exports.
+
 ## [3.1] - 2026-12-18
 
 ### Added — Direct Apple Mail Library Import (`~/Library/Mail` & `.mbox`) & Folder Structure Preservation
