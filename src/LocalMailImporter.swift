@@ -6,6 +6,20 @@ import Compression
 struct LoadedLocalMessage {
     let meta: MailItemMeta
     let document: ParsedMailDocument
+    let relativeFolderPath: [String]
+    let missingLocalAttachments: [String]
+
+    init(
+        meta: MailItemMeta,
+        document: ParsedMailDocument,
+        relativeFolderPath: [String] = [],
+        missingLocalAttachments: [String] = []
+    ) {
+        self.meta = meta
+        self.document = document
+        self.relativeFolderPath = relativeFolderPath
+        self.missingLocalAttachments = missingLocalAttachments
+    }
 }
 
 enum LocalImportError: LocalizedError {
@@ -414,7 +428,8 @@ enum EMLFolderImporter {
             receivedDate: effectiveDate,
             attachmentCount: parsedDoc.attachments.count
         )
-        return LoadedLocalMessage(meta: meta, document: parsedDoc)
+        let relFolder = deriveRelativeFolderPath(fileURL: fileURL, rootFolderURL: rootFolderURL)
+        return LoadedLocalMessage(meta: meta, document: parsedDoc, relativeFolderPath: relFolder)
     }
 
     static func decodeRawMessageSource(_ data: Data, isEMLX: Bool) -> String {
@@ -446,6 +461,18 @@ enum EMLFolderImporter {
             return root.lastPathComponent
         }
         return parent.lastPathComponent
+    }
+
+    static func deriveRelativeFolderPath(fileURL: URL, rootFolderURL: URL) -> [String] {
+        let parentPath = fileURL.deletingLastPathComponent().standardizedFileURL.path
+        let rootPath = rootFolderURL.standardizedFileURL.path
+        guard parentPath != rootPath, parentPath.hasPrefix(rootPath + "/") else {
+            return []
+        }
+        let rel = String(parentPath.dropFirst(rootPath.count + 1))
+        return rel.split(separator: "/")
+            .map { FileHardening.sanitizeName(String($0), maxLength: 80) }
+            .filter { !$0.isEmpty && $0 != "." && $0 != ".." }
     }
 }
 
@@ -527,7 +554,8 @@ final class OLMArchiveImporter {
                 receivedDate: effectiveDate,
                 attachmentCount: parsedDoc.attachments.count
             )
-            return LoadedLocalMessage(meta: meta, document: parsedDoc)
+            let relFolder = OLMArchiveImporter.extractRelativeFolderPath(fromArchivePath: zipEntry.name)
+            return LoadedLocalMessage(meta: meta, document: parsedDoc, relativeFolderPath: relFolder)
 
         case .outlookXML(let zipEntry):
             let xmlData = try zip.readData(for: zipEntry)
@@ -619,7 +647,8 @@ final class OLMArchiveImporter {
                 receivedDate: receivedDate,
                 attachmentCount: attachments.count
             )
-            return LoadedLocalMessage(meta: meta, document: doc)
+            let relFolder = OLMArchiveImporter.extractRelativeFolderPath(fromArchivePath: zipEntry.name)
+            return LoadedLocalMessage(meta: meta, document: doc, relativeFolderPath: relFolder)
         }
     }
 
@@ -654,7 +683,7 @@ final class OLMArchiveImporter {
         return name
     }
 
-    private static func guessMimeType(fromFilename name: String) -> String {
+    static func guessMimeType(fromFilename name: String) -> String {
         switch (name as NSString).pathExtension.lowercased() {
         case "png": return "image/png"
         case "jpg", "jpeg": return "image/jpeg"
@@ -679,6 +708,24 @@ final class OLMArchiveImporter {
             return comps[idx + 1]
         }
         return "Outlook"
+    }
+
+    static func extractRelativeFolderPath(fromArchivePath path: String) -> [String] {
+        let comps = path.split(separator: "/").map(String.init)
+        guard comps.count >= 2 else { return [] }
+        let dirComps = Array(comps.dropLast())
+        var cleaned: [String] = []
+        for c in dirComps {
+            let lower = c.lowercased()
+            if lower == "accounts" || lower.hasPrefix("com.microsoft.__") {
+                continue
+            }
+            let safe = FileHardening.sanitizeName(c, maxLength: 80)
+            if !safe.isEmpty && safe != "." && safe != ".." {
+                cleaned.append(safe)
+            }
+        }
+        return cleaned
     }
 }
 

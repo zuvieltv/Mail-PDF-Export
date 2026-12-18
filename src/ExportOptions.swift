@@ -4,12 +4,14 @@ import Foundation
 
 enum MailSourceMode: String, Codable, CaseIterable {
     case appleMail = "apple_mail"
+    case appleMailLibrary = "apple_mail_library"
     case emlFolder = "eml_folder"
     case olmArchive = "olm_archive"
 
     var displayName: String {
         switch self {
         case .appleMail: return "Apple Mail (selected emails)"
+        case .appleMailLibrary: return "Apple Mail Library (~/Library/Mail / .mbox — direct)"
         case .emlFolder: return "Folder with .eml / .emlx files (Outlook / Thunderbird)"
         case .olmArchive: return "Outlook for Mac Archive (.olm)"
         }
@@ -61,28 +63,32 @@ struct ExportOptionsConfig: Codable, Equatable {
     var pdfMode: PDFExportMode = .appleMailNative
     var ocrMode: PDFOCRMode = .off
     var skipInlineImages: Bool = true
+    var preserveSourceFolderStructure: Bool = true
 
     static let defaultOptions = ExportOptionsConfig(
         sourceMode: .appleMail,
         pdfMode: .appleMailNative,
         ocrMode: .off,
-        skipInlineImages: true
+        skipInlineImages: true,
+        preserveSourceFolderStructure: true
     )
 
     enum CodingKeys: String, CodingKey {
-        case sourceMode, pdfMode, ocrMode, skipInlineImages
+        case sourceMode, pdfMode, ocrMode, skipInlineImages, preserveSourceFolderStructure
     }
 
     init(
         sourceMode: MailSourceMode = .appleMail,
         pdfMode: PDFExportMode = .appleMailNative,
         ocrMode: PDFOCRMode = .off,
-        skipInlineImages: Bool = true
+        skipInlineImages: Bool = true,
+        preserveSourceFolderStructure: Bool = true
     ) {
         self.sourceMode = sourceMode
         self.pdfMode = pdfMode
         self.ocrMode = ocrMode
         self.skipInlineImages = skipInlineImages
+        self.preserveSourceFolderStructure = preserveSourceFolderStructure
     }
 
     init(from decoder: Decoder) throws {
@@ -91,5 +97,6 @@ struct ExportOptionsConfig: Codable, Equatable {
         pdfMode = (try? c.decode(PDFExportMode.self, forKey: .pdfMode)) ?? .appleMailNative
         ocrMode = (try? c.decode(PDFOCRMode.self, forKey: .ocrMode)) ?? .off
         skipInlineImages = (try? c.decode(Bool.self, forKey: .skipInlineImages)) ?? true
+        preserveSourceFolderStructure = (try? c.decode(Bool.self, forKey: .preserveSourceFolderStructure)) ?? true
     }
 }

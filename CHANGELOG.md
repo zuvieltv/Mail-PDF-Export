@@ -2,6 +2,16 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [3.1] - 2026-12-18
+
+### Added — Direct Apple Mail Library Import (`~/Library/Mail` & `.mbox`) & Folder Structure Preservation
+- **Apple Mail Library Direct Import (`~/Library/Mail` / `.mbox` — 100% Read-Only):** New `Mail source` mode that reads Apple Mail's on-disk storage (`~/Library/Mail/V*`) or exported `.mbox` folders directly at full SSD speed — no Apple Mail app, no AppleScript, and zero `-1712` / `-10000` errors.
+- **Interactive Mailbox & Subfolder Picker (`Choose Mailboxes…`):** Tree view of all accounts, mailboxes, and nested `.mbox` subfolders with message counts, IMAP Modified UTF-7 umlaut decoding (e.g. `Entwürfe`, `Gelöschte Elemente`), and one-click presets including **Inbox & Sent (+ Subfolders)** (default), **All (No Trash/Junk)**, **All**, and **None**.
+- **Full `.partial.emlx` + External `Attachments/` Assembly & Classic `.mbox` Support:** Automatically pairs Apple Mail's `.partial.emlx` files with sibling `Attachments/<id>/` files (including inline `cid:` images and PDF/Office attachments), cleanly reports any IMAP attachments not downloaded locally, and also reads classic RFC 4155 `mbox` files exported via *Mailbox → Export Mailbox…*.
+- **Preserve Original Folder Structure:** New option (`Preserve original folder structure`, enabled by default for local sources) mirrors the exact Inbox/Sent/subfolder tree into the PDF destination folder (works across Apple Mail Library, `.eml`/`.emlx` folders, and Outlook `.olm` archives, and optionally combines with ISO-8601 date subfolders).
+- **Direct Folder / `.olm` / `.mbox` Handoff (`application(_:open:)`):** Drag any `.eml` folder, `.mbox` bundle, or `.olm` archive onto `Mail-PDF-Export.app` (or open directly from companion tools like `Outlook-Graph-Export`) to load it immediately.
+- **Full Disk Access Detection & 1-Click Helper:** Detects macOS TCC permission for `~/Library/Mail` and offers a direct button to *System Settings → Privacy & Security → Full Disk Access*.
+
 ## [3.0] - 2026-12-17
 
 ### Added — Multi-Client Support (Apple Mail + Outlook for Mac `.olm` + `.eml` / `.emlx`)

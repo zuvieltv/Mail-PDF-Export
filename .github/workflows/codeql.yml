@@ -45,6 +45,7 @@ jobs:
             src/ExportOptions.swift \
             src/HTMLToPDFExporter.swift \
             src/LocalMailImporter.swift \
+            src/MailLibraryImporter.swift \
             src/NamingEngine.swift \
             src/PDFOCREngine.swift \
             src/MailPDFExport.swift \

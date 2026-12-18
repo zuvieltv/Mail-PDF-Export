@@ -5,12 +5,13 @@ import UniformTypeIdentifiers
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v3.0) — Quick Start Guide & Help
+Mail-PDF-Export (v3.1) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports emails and attachments as searchable, organized PDFs from:
 • Apple Mail (currently selected emails)
-• Folders with .eml / .emlx files (Microsoft Outlook Drag & Drop, Thunderbird, etc.)
+• Apple Mail Library (~/Library/Mail / .mbox — direct read-only disk import, no Apple Mail needed!)
+• Folders with .eml / .emlx files (Microsoft Outlook Drag & Drop, Outlook-Graph-Export, Thunderbird, etc.)
 • Microsoft Outlook for Mac Archives (.olm) — native Pure-Swift ZIP/ZIP64 reader
 
 100% locally, with zero cloud services, zero third-party dependencies, and zero network connections.
@@ -18,11 +19,13 @@ Mail-PDF-Export exports emails and attachments as searchable, organized PDFs fro
 QUICK START
 1. Choose your "Mail source":
    • Apple Mail: Select one or more emails in Apple Mail.
-   • Folder with .eml / .emlx files: Drag emails out of Outlook (New or Legacy) or Thunderbird into a folder, then click "Choose Source…".
-   • Outlook for Mac Archive (.olm): In Outlook for Mac choose File → Export to create a .olm archive, then select it via "Choose Source…".
+   • Apple Mail Library (direct): Reads ~/Library/Mail (or any exported .mbox folder) directly in read-only mode — no Apple Mail or AppleScript required! Click "Choose Mailboxes…" to pick Inbox, Sent, and any subfolders (automatically merges .partial.emlx with Apple Mail's external Attachments/ folders).
+     Note: Direct access to ~/Library/Mail requires one-time Full Disk Access in System Settings → Privacy & Security → Full Disk Access.
+   • Folder with .eml / .emlx files: Drag emails out of Outlook (New or Legacy) or Thunderbird into a folder (or use Outlook-Graph-Export), then click "Choose .eml Folder…".
+   • Outlook for Mac Archive (.olm): In Outlook for Mac choose File → Export to create a .olm archive, then select it via "Choose .olm Archive…".
 2. Choose your destination folder via "Choose Folder…" (Cmd+O).
    • Folders & archive paths are remembered automatically.
-3. Optional: Configure "File Naming…", "Date subfolders", "PDF export mode", "PDF OCR", and "Skip inline signature images (cid:)".
+3. Optional: Configure "File Naming…", "Preserve original folder structure", "Date subfolders", "PDF export mode", "PDF OCR", and "Skip inline signature images (cid:)".
 4. Click "Start Export" (Cmd+R).
 
 PDF EXPORT MODES & INTEGRATED OCR (EXPORT OPTIONS)
@@ -181,6 +184,7 @@ enum ConfigStore {
     private static func sourceFileURL(for mode: MailSourceMode) -> URL? {
         switch mode {
         case .appleMail: return nil
+        case .appleMailLibrary: return configDirURL.appendingPathComponent("mail_library_source_path.txt", isDirectory: false)
         case .emlFolder: return configDirURL.appendingPathComponent("eml_source_path.txt", isDirectory: false)
         case .olmArchive: return configDirURL.appendingPathComponent("olm_source_path.txt", isDirectory: false)
         }
@@ -219,12 +223,12 @@ enum ConfigStore {
               let raw = try? String(contentsOf: cfgURL, encoding: .utf8) else {
             return nil
         }
-        return validateStoredPath(raw, expectDirectory: mode == .emlFolder)
+        return validateStoredPath(raw, expectDirectory: mode != .olmArchive)
     }
 
     static func saveSourcePath(_ url: URL, for mode: MailSourceMode) {
         guard let cfgURL = sourceFileURL(for: mode) else { return }
-        persistPath(url.path, to: cfgURL, trailingSlash: mode == .emlFolder)
+        persistPath(url.path, to: cfgURL, trailingSlash: mode != .olmArchive)
     }
 
     private static func persistPath(_ rawPath: String, to fileURL: URL, trailingSlash: Bool) {
@@ -1038,6 +1042,234 @@ final class ReadmeWindowController: NSWindowController {
     }
 }
 
+// MARK: - Apple Mail Library Mailbox Picker Sheet
+
+private extension NSButton {
+    private static var mpeRepObjKey: UInt8 = 0
+    var mpeRepresentedObject: Any? {
+        get { objc_getAssociatedObject(self, &Self.mpeRepObjKey) }
+        set { objc_setAssociatedObject(self, &Self.mpeRepObjKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC) }
+    }
+}
+
+final class MailLibraryPickerPanel: NSPanel, NSOutlineViewDataSource, NSOutlineViewDelegate {
+    private let roots: [MailLibraryNode]
+    private let outlineView = NSOutlineView()
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private let onDone: () -> Void
+
+    init(roots: [MailLibraryNode], titleSuffix: String, onDone: @escaping () -> Void) {
+        self.roots = roots
+        self.onDone = onDone
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 470),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        self.title = "Choose Apple Mail Mailboxes (\(titleSuffix))"
+        self.minSize = NSSize(width: 480, height: 380)
+        buildUI()
+        outlineView.reloadData()
+        for r in roots {
+            outlineView.expandItem(r, expandChildren: true)
+        }
+        updateSummary()
+    }
+
+    private func buildUI() {
+        let rootView = NSView()
+        rootView.translatesAutoresizingMaskIntoConstraints = false
+        contentView = rootView
+
+        let hint = NSTextField(labelWithString: "Select accounts, mailboxes & subfolders to export (clicking a folder toggles all its subfolders):")
+        hint.font = NSFont.systemFont(ofSize: 12)
+        hint.textColor = .secondaryLabelColor
+
+        let inboxSentBtn = NSButton(title: "Inbox & Sent (+ Subfolders)", target: self, action: #selector(selectInboxAndSent))
+        inboxSentBtn.bezelStyle = .rounded; inboxSentBtn.controlSize = .small
+        let noTrashBtn = NSButton(title: "All (No Trash/Junk)", target: self, action: #selector(selectAllNoTrash))
+        noTrashBtn.bezelStyle = .rounded; noTrashBtn.controlSize = .small
+        let allBtn = NSButton(title: "All", target: self, action: #selector(selectAllMailboxes))
+        allBtn.bezelStyle = .rounded; allBtn.controlSize = .small
+        let noneBtn = NSButton(title: "None", target: self, action: #selector(selectNoMailboxes))
+        noneBtn.bezelStyle = .rounded; noneBtn.controlSize = .small
+
+        let presetRow = NSStackView(views: [inboxSentBtn, noTrashBtn, allBtn, noneBtn, NSView()])
+        presetRow.orientation = .horizontal
+        presetRow.spacing = 6
+
+        let nameCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("mbName"))
+        nameCol.title = "Account / Mailbox"
+        nameCol.width = 410
+        nameCol.minWidth = 220
+        outlineView.addTableColumn(nameCol)
+
+        let cntCol = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("mbCount"))
+        cntCol.title = "Emails"
+        cntCol.width = 85
+        cntCol.minWidth = 65
+        cntCol.maxWidth = 110
+        outlineView.addTableColumn(cntCol)
+
+        outlineView.outlineTableColumn = nameCol
+        outlineView.headerView = NSTableHeaderView()
+        outlineView.rowHeight = 22
+        outlineView.usesAlternatingRowBackgroundColors = true
+        outlineView.dataSource = self
+        outlineView.delegate = self
+
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.documentView = outlineView
+
+        summaryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        summaryLabel.textColor = .secondaryLabelColor
+
+        let doneBtn = NSButton(title: "Apply Selection", target: self, action: #selector(doneTapped))
+        doneBtn.bezelStyle = .rounded
+        doneBtn.keyEquivalent = "\r"
+
+        let bottomRow = NSStackView(views: [summaryLabel, NSView(), doneBtn])
+        bottomRow.orientation = .horizontal
+        bottomRow.alignment = .centerY
+
+        let vStack = NSStackView(views: [hint, presetRow, scroll, bottomRow])
+        vStack.orientation = .vertical
+        vStack.alignment = .leading
+        vStack.spacing = 10
+        vStack.translatesAutoresizingMaskIntoConstraints = false
+        presetRow.widthAnchor.constraint(equalTo: vStack.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: vStack.widthAnchor).isActive = true
+        bottomRow.widthAnchor.constraint(equalTo: vStack.widthAnchor).isActive = true
+
+        rootView.addSubview(vStack)
+        NSLayoutConstraint.activate([
+            vStack.topAnchor.constraint(equalTo: rootView.topAnchor, constant: 14),
+            vStack.leadingAnchor.constraint(equalTo: rootView.leadingAnchor, constant: 14),
+            vStack.trailingAnchor.constraint(equalTo: rootView.trailingAnchor, constant: -14),
+            vStack.bottomAnchor.constraint(equalTo: rootView.bottomAnchor, constant: -14)
+        ])
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+        if let node = item as? MailLibraryNode { return node.children.count }
+        return roots.count
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
+        if let node = item as? MailLibraryNode { return node.children[index] }
+        return roots[index]
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
+        if let node = item as? MailLibraryNode { return !node.children.isEmpty }
+        return false
+    }
+
+    func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
+        guard let node = item as? MailLibraryNode, let colID = tableColumn?.identifier.rawValue else { return nil }
+        if colID == "mbName" {
+            let cellID = NSUserInterfaceItemIdentifier("MLCheckCell")
+            let cell: NSTableCellView
+            let btn: NSButton
+            if let reused = outlineView.makeView(withIdentifier: cellID, owner: self) as? NSTableCellView,
+               let existing = reused.subviews.first as? NSButton {
+                cell = reused
+                btn = existing
+            } else {
+                cell = NSTableCellView()
+                cell.identifier = cellID
+                btn = NSButton(checkboxWithTitle: "", target: self, action: #selector(checkboxToggled(_:)))
+                btn.translatesAutoresizingMaskIntoConstraints = false
+                btn.lineBreakMode = .byTruncatingTail
+                cell.addSubview(btn)
+                NSLayoutConstraint.activate([
+                    btn.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+                    btn.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -2),
+                    btn.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+                ])
+            }
+            btn.title = node.displayName
+            btn.font = (node.role == .account) ? NSFont.systemFont(ofSize: 12, weight: .semibold) : NSFont.systemFont(ofSize: 12)
+            btn.state = node.isSelected ? .on : .off
+            btn.mpeRepresentedObject = node
+            return cell
+        } else {
+            let cellID = NSUserInterfaceItemIdentifier("MLCountCell")
+            let cell: NSTableCellView
+            let lbl: NSTextField
+            if let reused = outlineView.makeView(withIdentifier: cellID, owner: self) as? NSTableCellView,
+               let tf = reused.textField {
+                cell = reused
+                lbl = tf
+            } else {
+                cell = NSTableCellView()
+                cell.identifier = cellID
+                lbl = NSTextField(labelWithString: "")
+                lbl.alignment = .right
+                lbl.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+                lbl.textColor = .secondaryLabelColor
+                lbl.translatesAutoresizingMaskIntoConstraints = false
+                cell.textField = lbl
+                cell.addSubview(lbl)
+                NSLayoutConstraint.activate([
+                    lbl.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 2),
+                    lbl.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                    lbl.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+                ])
+            }
+            let count = (node.role == .account) ? node.recursiveMessageCount : node.messages.count
+            lbl.stringValue = "\(count)"
+            return cell
+        }
+    }
+
+    @objc private func checkboxToggled(_ sender: NSButton) {
+        guard let node = sender.mpeRepresentedObject as? MailLibraryNode else { return }
+        node.setSelectedRecursively(sender.state == .on)
+        MailLibraryImporter.syncAccountCheckboxStates(roots: roots)
+        outlineView.reloadData()
+        updateSummary()
+    }
+
+    @objc private func selectInboxAndSent() {
+        MailLibraryImporter.applyInboxAndSentSelection(to: roots)
+        outlineView.reloadData()
+        updateSummary()
+    }
+
+    @objc private func selectAllNoTrash() {
+        MailLibraryImporter.applyAllNonTrashSelection(to: roots)
+        outlineView.reloadData()
+        updateSummary()
+    }
+
+    @objc private func selectAllMailboxes() {
+        for r in roots { r.setSelectedRecursively(true) }
+        outlineView.reloadData()
+        updateSummary()
+    }
+
+    @objc private func selectNoMailboxes() {
+        for r in roots { r.setSelectedRecursively(false) }
+        outlineView.reloadData()
+        updateSummary()
+    }
+
+    private func updateSummary() {
+        let selectedItems = roots.flatMap { $0.collectSelectedMessages() }
+        let selectedBoxes = roots.flatMap { $0.flattenedAll() }.filter { $0.role != .account && $0.isSelected }.count
+        summaryLabel.stringValue = "Selected: \(selectedItems.count) emails in \(selectedBoxes) mailbox(es)"
+    }
+
+    @objc private func doneTapped() {
+        onDone()
+        sheetParent?.endSheet(self, returnCode: .OK)
+    }
+}
+
 // MARK: - Main Window & Export Controller
 
 final class MainController: NSObject, NSWindowDelegate {
@@ -1050,6 +1282,7 @@ final class MainController: NSObject, NSWindowDelegate {
     private let permOpenButton = NSButton(title: "Open Settings", target: nil, action: nil)
     private let sourceModePopup = NSPopUpButton()
     private let sourcePathLabel = NSTextField(labelWithString: "")
+    private let chooseMailboxesButton = NSButton(title: "Choose Mailboxes…", target: nil, action: nil)
     private let chooseSourceButton = NSButton(title: "Choose Source…", target: nil, action: nil)
     private var sourcePathRowRef: NSStackView?
     private let folderValueLabel = NSTextField(labelWithString: "")
@@ -1059,11 +1292,13 @@ final class MainController: NSObject, NSWindowDelegate {
     private let namingSummaryLabel = NSTextField(labelWithString: "")
     private let namingButton = NSButton(title: "File Naming…", target: nil, action: nil)
     private let subfolderPopup = NSPopUpButton()
+    private let preserveFolderStructureCheckbox = NSButton(checkboxWithTitle: "Preserve original folder structure (Inbox / Sent / subfolders)", target: nil, action: nil)
     private let pdfModePopup = NSPopUpButton()
     private let ocrModePopup = NSPopUpButton()
     private let skipInlineImagesCheckbox = NSButton(checkboxWithTitle: "Skip inline signature images (cid:) as separate attachments", target: nil, action: nil)
     weak var sourceModeMenuRef: NSMenu?
     weak var subfolderMenuRef: NSMenu?
+    weak var preserveFolderStructureMenuRef: NSMenuItem?
     weak var pdfModeMenuRef: NSMenu?
     weak var ocrModeMenuRef: NSMenu?
     weak var skipInlineMenuRef: NSMenuItem?
@@ -1093,6 +1328,11 @@ final class MainController: NSObject, NSWindowDelegate {
     private var isCancelled = false
 
     private var targetFolderURL: URL?
+    private var mailLibrarySourceURL: URL = MailLibraryImporter.defaultMailLibraryURL
+    private var mailLibraryRoots: [MailLibraryNode] = []
+    private var mailLibraryEffectiveRootPath: String = ""
+    private var mailLibraryVersionLabel: String = ""
+    private var mailLibraryNeedsFullDiskAccess: Bool = false
     private var emlSourceURL: URL?
     private var olmSourceURL: URL?
     private var namingConfig: NamingConfig
@@ -1107,6 +1347,7 @@ final class MainController: NSObject, NSWindowDelegate {
     private var activeLocalSourceURL: URL? {
         switch namingConfig.exportOptions.sourceMode {
         case .appleMail: return nil
+        case .appleMailLibrary: return mailLibrarySourceURL
         case .emlFolder: return emlSourceURL
         case .olmArchive: return olmSourceURL
         }
@@ -1131,6 +1372,7 @@ final class MainController: NSObject, NSWindowDelegate {
         window.delegate = self
 
         targetFolderURL = ConfigStore.loadTargetFolder()
+        mailLibrarySourceURL = ConfigStore.loadSourcePath(for: .appleMailLibrary) ?? MailLibraryImporter.defaultMailLibraryURL
         emlSourceURL = ConfigStore.loadSourcePath(for: .emlFolder)
         olmSourceURL = ConfigStore.loadSourcePath(for: .olmArchive)
         buildUI()
@@ -1167,7 +1409,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 3.0  •  Apple Mail, Outlook (.olm) & .eml PDF Export with Direct MIME & Native OCR (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 3.1  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -1218,14 +1460,18 @@ final class MainController: NSObject, NSWindowDelegate {
         sourcePathLabel.lineBreakMode = .byTruncatingMiddle
         sourcePathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        chooseMailboxesButton.target = self
+        chooseMailboxesButton.action = #selector(openMailboxPicker)
+        chooseMailboxesButton.bezelStyle = .rounded
+
         chooseSourceButton.target = self
         chooseSourceButton.action = #selector(chooseSource)
         chooseSourceButton.bezelStyle = .rounded
 
-        let sourcePathRow = NSStackView(views: [sourcePathLabel, chooseSourceButton])
+        let sourcePathRow = NSStackView(views: [sourcePathLabel, chooseMailboxesButton, chooseSourceButton])
         sourcePathRow.orientation = .horizontal
         sourcePathRow.alignment = .centerY
-        sourcePathRow.spacing = 10
+        sourcePathRow.spacing = 8
         sourcePathRowRef = sourcePathRow
 
         let divider0 = NSBox()
@@ -1326,11 +1572,15 @@ final class MainController: NSObject, NSWindowDelegate {
         ocrModeRow.alignment = .centerY
         ocrModeRow.spacing = 8
 
+        preserveFolderStructureCheckbox.target = self
+        preserveFolderStructureCheckbox.action = #selector(preserveFolderStructureToggled)
+        preserveFolderStructureCheckbox.font = NSFont.systemFont(ofSize: 12)
+
         skipInlineImagesCheckbox.target = self
         skipInlineImagesCheckbox.action = #selector(skipInlineImagesToggled)
         skipInlineImagesCheckbox.font = NSFont.systemFont(ofSize: 12)
 
-        let configStack = NSStackView(views: [sourceModeRow, sourcePathRow, divider0, folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
+        let configStack = NSStackView(views: [sourceModeRow, sourcePathRow, divider0, folderTitle, folderRow, divider, namingTitle, namingRow, divider2, subfolderRow, preserveFolderStructureCheckbox, divider3, pdfModeRow, ocrModeRow, skipInlineImagesCheckbox])
         configStack.orientation = .vertical
         configStack.alignment = .leading
         configStack.spacing = 6
@@ -1487,7 +1737,21 @@ final class MainController: NSObject, NSWindowDelegate {
     // MARK: - UI Updaters
 
     private func updatePermissionUI() {
-        if namingConfig.exportOptions.sourceMode.isLocalFileSource {
+        let mode = namingConfig.exportOptions.sourceMode
+        if mode == .appleMailLibrary {
+            if mailLibraryNeedsFullDiskAccess {
+                permStatusLabel.stringValue = "● Full Disk Access required to read ~/Library/Mail directly (or choose an exported .mbox folder)"
+                permStatusLabel.textColor = .systemOrange
+                permOpenButton.title = "Open Full Disk Access"
+                permOpenButton.isHidden = false
+            } else {
+                permStatusLabel.stringValue = "● Direct Apple Mail Library read-only mode (no Apple Mail or AppleScript required)"
+                permStatusLabel.textColor = .systemGreen
+                permOpenButton.isHidden = true
+            }
+            return
+        }
+        if mode.isLocalFileSource {
             permStatusLabel.stringValue = "● Local file import mode (no Apple Mail or Device Control permission required)"
             permStatusLabel.textColor = .systemGreen
             permOpenButton.isHidden = true
@@ -1499,6 +1763,7 @@ final class MainController: NSObject, NSWindowDelegate {
             permOpenButton.isHidden = true
             return
         }
+        permOpenButton.title = "Open Settings"
         let trusted = AXIsProcessTrusted()
         if trusted {
             permStatusLabel.stringValue = "● Device Control / Accessibility: Active"
@@ -1523,7 +1788,12 @@ final class MainController: NSObject, NSWindowDelegate {
         }
         let isLocal = mode.isLocalFileSource
         sourcePathRowRef?.isHidden = !isLocal
-        if mode == .emlFolder {
+        chooseMailboxesButton.isHidden = (mode != .appleMailLibrary)
+        if mode == .appleMailLibrary {
+            chooseSourceButton.title = "Choose Folder/.mbox…"
+            sourcePathLabel.stringValue = mailLibrarySourceURL.path
+            sourcePathLabel.textColor = .labelColor
+        } else if mode == .emlFolder {
             chooseSourceButton.title = "Choose .eml Folder…"
             if let url = emlSourceURL {
                 sourcePathLabel.stringValue = url.path
@@ -1583,9 +1853,12 @@ final class MainController: NSObject, NSWindowDelegate {
                 }
             }
         }
+        preserveFolderStructureCheckbox.state = namingConfig.exportOptions.preserveSourceFolderStructure ? .on : .off
         skipInlineImagesCheckbox.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
         let running = readIsExporting()
         pdfModePopup.isEnabled = !running && !isLocal
+        preserveFolderStructureCheckbox.isEnabled = !running && isLocal
+        preserveFolderStructureMenuRef?.state = namingConfig.exportOptions.preserveSourceFolderStructure ? .on : .off
         skipInlineImagesCheckbox.isEnabled = !running && (isLocal || namingConfig.exportOptions.pdfMode == .htmlToPdf)
         skipInlineMenuRef?.state = namingConfig.exportOptions.skipInlineImages ? .on : .off
         updateSourceUI()
@@ -1602,10 +1875,12 @@ final class MainController: NSObject, NSWindowDelegate {
         let isLocal = namingConfig.exportOptions.sourceMode.isLocalFileSource
         startButton.isEnabled = !running
         sourceModePopup.isEnabled = !running
+        chooseMailboxesButton.isEnabled = !running && !mailLibraryRoots.isEmpty
         chooseSourceButton.isEnabled = !running
         chooseFolderButton.isEnabled = !running
         namingButton.isEnabled = !running
         subfolderPopup.isEnabled = !running
+        preserveFolderStructureCheckbox.isEnabled = !running && isLocal
         pdfModePopup.isEnabled = !running && !isLocal
         ocrModePopup.isEnabled = !running
         skipInlineImagesCheckbox.isEnabled = !running && (isLocal || namingConfig.exportOptions.pdfMode == .htmlToPdf)
@@ -1663,6 +1938,60 @@ final class MainController: NSObject, NSWindowDelegate {
                 } catch {
                     DispatchQueue.main.async {
                         self.selectedCountLabel.stringValue = "Selected emails in Apple Mail: (Access pending)"
+                    }
+                }
+
+            case .appleMailLibrary:
+                let targetRoot = localURL ?? MailLibraryImporter.defaultMailLibraryURL
+                let prevSelectedIDs = Set(self.mailLibraryRoots.flatMap { $0.flattenedAll() }.filter { $0.isSelected }.map { $0.id })
+                let prevRootPath = self.mailLibraryEffectiveRootPath
+                switch MailLibraryImporter.checkAccess(at: targetRoot) {
+                case .fullDiskAccessRequired:
+                    DispatchQueue.main.async {
+                        self.mailLibraryNeedsFullDiskAccess = true
+                        self.mailLibraryRoots = []
+                        self.mailLibraryEffectiveRootPath = ""
+                        self.updatePermissionUI()
+                        self.updateButtonStates()
+                        self.selectedCountLabel.stringValue = "Apple Mail Library: Full Disk Access required (click \"Open Full Disk Access\")"
+                    }
+                case .notFound:
+                    DispatchQueue.main.async {
+                        self.mailLibraryNeedsFullDiskAccess = false
+                        self.mailLibraryRoots = []
+                        self.mailLibraryEffectiveRootPath = ""
+                        self.updatePermissionUI()
+                        self.updateButtonStates()
+                        self.selectedCountLabel.stringValue = "Apple Mail Library: Folder not found — choose ~/Library/Mail or .mbox"
+                    }
+                case .readable(let effectiveRoot, let verLabel):
+                    do {
+                        let roots = try MailLibraryImporter.discoverTree(at: effectiveRoot)
+                        if effectiveRoot.path == prevRootPath && !prevSelectedIDs.isEmpty {
+                            for node in roots.flatMap({ $0.flattenedAll() }) where node.role != .account {
+                                node.isSelected = prevSelectedIDs.contains(node.id)
+                            }
+                            MailLibraryImporter.syncAccountCheckboxStates(roots: roots)
+                        }
+                        let selMsgs = roots.flatMap { $0.collectSelectedMessages() }.count
+                        let selBoxes = roots.flatMap { $0.flattenedAll() }.filter { $0.role != .account && $0.isSelected }.count
+                        DispatchQueue.main.async {
+                            self.mailLibraryNeedsFullDiskAccess = false
+                            self.mailLibraryRoots = roots
+                            self.mailLibraryEffectiveRootPath = effectiveRoot.path
+                            self.mailLibraryVersionLabel = verLabel
+                            self.updatePermissionUI()
+                            self.updateButtonStates()
+                            self.selectedCountLabel.stringValue = "Apple Mail Library (\(verLabel)): \(selMsgs) emails in \(selBoxes) selected mailbox(es)"
+                        }
+                    } catch {
+                        DispatchQueue.main.async {
+                            self.mailLibraryNeedsFullDiskAccess = false
+                            self.mailLibraryRoots = []
+                            self.updatePermissionUI()
+                            self.updateButtonStates()
+                            self.selectedCountLabel.stringValue = "Apple Mail Library: Error scanning folder"
+                        }
                     }
                 }
 
@@ -1782,6 +2111,17 @@ final class MainController: NSObject, NSWindowDelegate {
                     }
                     completion(samples)
 
+                case .appleMailLibrary:
+                    let pairs = self.mailLibraryRoots.flatMap { $0.collectSelectedMessages() }.prefix(3)
+                    let effRoot = self.mailLibraryEffectiveRootPath
+                    var loaded: [LoadedLocalMessage] = []
+                    for (i, pair) in pairs.enumerated() {
+                        if let item = try? MailLibraryImporter.loadMessage(node: pair.node, ref: pair.ref, allowedRootPath: effRoot, index: i + 1) {
+                            loaded.append(item)
+                        }
+                    }
+                    completion(buildSamples(from: loaded))
+
                 case .emlFolder:
                     guard let folderURL = localURL else { completion([]); return }
                     let files = EMLFolderImporter.discoverMessageFiles(in: folderURL).prefix(3)
@@ -1852,7 +2192,13 @@ final class MainController: NSObject, NSWindowDelegate {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
 
-        if mode == .emlFolder {
+        if mode == .appleMailLibrary {
+            panel.title = "Choose Apple Mail Library (~/Library/Mail) or Exported .mbox Folder"
+            panel.prompt = "Select Mail Folder"
+            panel.canChooseDirectories = true
+            panel.canChooseFiles = false
+            panel.directoryURL = mailLibrarySourceURL
+        } else if mode == .emlFolder {
             panel.title = "Choose Folder Containing .eml / .emlx Files"
             panel.prompt = "Select Folder"
             panel.canChooseDirectories = true
@@ -1872,7 +2218,11 @@ final class MainController: NSObject, NSWindowDelegate {
         }
 
         if panel.runModal() == .OK, let selected = panel.url {
-            if mode == .emlFolder {
+            if mode == .appleMailLibrary {
+                mailLibrarySourceURL = selected
+                mailLibraryRoots = []
+                mailLibraryEffectiveRootPath = ""
+            } else if mode == .emlFolder {
                 emlSourceURL = selected
             } else {
                 olmSourceURL = selected
@@ -1882,6 +2232,80 @@ final class MainController: NSObject, NSWindowDelegate {
             appendLog("Mail source selected: \(selected.path)")
             refreshSelectionCount()
         }
+    }
+
+    @objc func openMailboxPicker() {
+        guard !readIsExporting() else { return }
+        guard !mailLibraryRoots.isEmpty else {
+            refreshSelectionCount()
+            return
+        }
+        let picker = MailLibraryPickerPanel(
+            roots: mailLibraryRoots,
+            titleSuffix: mailLibraryVersionLabel.isEmpty ? mailLibrarySourceURL.lastPathComponent : mailLibraryVersionLabel
+        ) { [weak self] in
+            guard let self = self else { return }
+            let selMsgs = self.mailLibraryRoots.flatMap { $0.collectSelectedMessages() }.count
+            let selBoxes = self.mailLibraryRoots.flatMap { $0.flattenedAll() }.filter { $0.role != .account && $0.isSelected }.count
+            let lbl = self.mailLibraryVersionLabel.isEmpty ? "Local" : self.mailLibraryVersionLabel
+            self.selectedCountLabel.stringValue = "Apple Mail Library (\(lbl)): \(selMsgs) emails in \(selBoxes) selected mailbox(es)"
+            self.appendLog("Mailboxes updated: \(selMsgs) emails selected across \(selBoxes) mailbox(es).")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.beginSheet(picker)
+    }
+
+    func openExternalSource(_ url: URL) {
+        guard !readIsExporting() else { return }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { return }
+
+        if isDir.boolValue {
+            let isMboxOrMailLib = (url.pathExtension.lowercased() == "mbox")
+                || url.path.contains("/Library/Mail")
+                || ((try? FileManager.default.contentsOfDirectory(atPath: url.path))?.contains(where: { $0.lowercased().hasSuffix(".mbox") }) ?? false)
+            if isMboxOrMailLib {
+                namingConfig.exportOptions.sourceMode = .appleMailLibrary
+                mailLibrarySourceURL = url
+                mailLibraryRoots = []
+                mailLibraryEffectiveRootPath = ""
+                NamingConfigStore.save(namingConfig)
+                ConfigStore.saveSourcePath(url, for: .appleMailLibrary)
+                updateNamingUI()
+                appendLog("Opened Apple Mail Library / .mbox source: \(url.path)")
+                refreshSelectionCount()
+            } else {
+                namingConfig.exportOptions.sourceMode = .emlFolder
+                emlSourceURL = url
+                NamingConfigStore.save(namingConfig)
+                ConfigStore.saveSourcePath(url, for: .emlFolder)
+                updateNamingUI()
+                appendLog("Opened .eml folder source: \(url.path)")
+                refreshSelectionCount()
+            }
+        } else {
+            let ext = url.pathExtension.lowercased()
+            if ext == "olm" || ext == "zip" {
+                namingConfig.exportOptions.sourceMode = .olmArchive
+                olmSourceURL = url
+                NamingConfigStore.save(namingConfig)
+                ConfigStore.saveSourcePath(url, for: .olmArchive)
+                updateNamingUI()
+                appendLog("Opened Outlook .olm archive: \(url.path)")
+                refreshSelectionCount()
+            } else if ext == "eml" || ext == "emlx" {
+                let parentFolder = url.deletingLastPathComponent()
+                namingConfig.exportOptions.sourceMode = .emlFolder
+                emlSourceURL = parentFolder
+                NamingConfigStore.save(namingConfig)
+                ConfigStore.saveSourcePath(parentFolder, for: .emlFolder)
+                updateNamingUI()
+                appendLog("Opened .eml folder source: \(parentFolder.path)")
+                refreshSelectionCount()
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
     }
 
     @objc func subfolderPopupChanged() {
@@ -1939,6 +2363,22 @@ final class MainController: NSObject, NSWindowDelegate {
         appendLog("PDF OCR: \(namingConfig.exportOptions.ocrMode.displayName)")
     }
 
+    @objc func preserveFolderStructureToggled() {
+        guard !readIsExporting() else { return }
+        namingConfig.exportOptions.preserveSourceFolderStructure = (preserveFolderStructureCheckbox.state == .on)
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Preserve original folder structure: \(namingConfig.exportOptions.preserveSourceFolderStructure ? "On" : "Off")")
+    }
+
+    @objc func togglePreserveFolderStructureFromMenu() {
+        guard !readIsExporting() else { return }
+        namingConfig.exportOptions.preserveSourceFolderStructure.toggle()
+        NamingConfigStore.save(namingConfig)
+        updateNamingUI()
+        appendLog("Preserve original folder structure: \(namingConfig.exportOptions.preserveSourceFolderStructure ? "On" : "Off")")
+    }
+
     @objc func skipInlineImagesToggled() {
         guard !readIsExporting() else { return }
         namingConfig.exportOptions.skipInlineImages = (skipInlineImagesCheckbox.state == .on)
@@ -1982,7 +2422,13 @@ final class MainController: NSObject, NSWindowDelegate {
     }
 
     @objc private func openAccessibilitySettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        let targetPref: String
+        if namingConfig.exportOptions.sourceMode == .appleMailLibrary {
+            targetPref = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+        } else {
+            targetPref = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        }
+        if let url = URL(string: targetPref) {
             NSWorkspace.shared.open(url)
         }
     }
@@ -2105,9 +2551,35 @@ final class MainController: NSObject, NSWindowDelegate {
             return
         }
 
-        // 1b) Ensure local source folder / .olm archive is selected when using local file source
+        // 1b) Ensure local source folder / .olm archive / Mail Library access is ready
         var selectedLocalSourceURL: URL? = nil
-        if sourceMode.isLocalFileSource {
+        var mailLibItemsSnapshot: [(node: MailLibraryNode, ref: MailLibraryMessageRef)] = []
+        var mailLibRootPathSnapshot: String = ""
+
+        if sourceMode == .appleMailLibrary {
+            if mailLibraryNeedsFullDiskAccess {
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Full Disk Access Required for ~/Library/Mail"
+                alert.informativeText = """
+                To read Apple Mail's on-disk library (~/Library/Mail) directly without Apple Mail, grant Full Disk Access once:
+
+                System Settings → Privacy & Security → Full Disk Access → add Mail-PDF-Export.app.
+
+                Alternative: Export any mailbox via Apple Mail (Mailbox → Export Mailbox…) and select that .mbox folder via "Choose Folder/.mbox…".
+                """
+                alert.addButton(withTitle: "Open Full Disk Access")
+                alert.addButton(withTitle: "Cancel")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    openAccessibilitySettings()
+                }
+                return
+            }
+            selectedLocalSourceURL = mailLibrarySourceURL
+            mailLibItemsSnapshot = mailLibraryRoots.flatMap { $0.collectSelectedMessages() }
+            mailLibRootPathSnapshot = mailLibraryEffectiveRootPath
+        } else if sourceMode.isLocalFileSource {
             if activeLocalSourceURL == nil {
                 chooseSource()
             }
@@ -2134,9 +2606,14 @@ final class MainController: NSObject, NSWindowDelegate {
 
         updateButtonStates()
         window.level = (sourceMode == .appleMail && activeNaming.exportOptions.pdfMode == .appleMailNative) ? .floating : .normal
-        statusLabel.stringValue = sourceMode.isLocalFileSource
-            ? "Scanning \(sourceMode == .olmArchive ? "Outlook .olm archive" : ".eml folder")…"
-            : "Reading selected emails from Apple Mail…"
+        let scanDesc: String
+        switch sourceMode {
+        case .appleMail: scanDesc = "Reading selected emails from Apple Mail…"
+        case .appleMailLibrary: scanDesc = "Scanning Apple Mail Library…"
+        case .emlFolder: scanDesc = "Scanning .eml folder…"
+        case .olmArchive: scanDesc = "Scanning Outlook .olm archive…"
+        }
+        statusLabel.stringValue = scanDesc
         progressLabel.stringValue = "Processed: 0 of ?"
         progressBar.doubleValue = 0
         statsLabel.stringValue = "PDFs: 0   •   Attachments: 0   •   OCR: 0   •   Errors: 0"
@@ -2153,7 +2630,9 @@ final class MainController: NSObject, NSWindowDelegate {
                     sourceURL: localURL,
                     destURL: destURL,
                     namingConfig: activeNaming,
-                    clipboardBackup: clipboardBackup
+                    clipboardBackup: clipboardBackup,
+                    mailLibraryItems: mailLibItemsSnapshot,
+                    mailLibraryRootPath: mailLibRootPathSnapshot
                 )
             }
         } else {
@@ -2164,14 +2643,16 @@ final class MainController: NSObject, NSWindowDelegate {
         }
     }
 
-    // MARK: - Background Export Worker (Local .eml Folder & Outlook .olm Archive)
+    // MARK: - Background Export Worker (Apple Mail Library, Local .eml Folder & Outlook .olm Archive)
 
     private func runLocalSourceExportWorker(
         sourceMode: MailSourceMode,
         sourceURL: URL,
         destURL: URL,
         namingConfig: NamingConfig,
-        clipboardBackup: PasteboardSnapshot
+        clipboardBackup: PasteboardSnapshot,
+        mailLibraryItems: [(node: MailLibraryNode, ref: MailLibraryMessageRef)] = [],
+        mailLibraryRootPath: String = ""
     ) {
         var stats = ExportStats()
         var abortedByUser = false
@@ -2250,12 +2731,37 @@ final class MainController: NSObject, NSWindowDelegate {
             }
         }
 
-        // Open source (.eml folder or Outlook .olm archive)
+        // Open source (Apple Mail Library, .eml folder, or Outlook .olm archive)
         var emlFiles: [URL] = []
         var olmImporter: OLMArchiveImporter? = nil
+        var libItems = mailLibraryItems
+        var libRootPath = mailLibraryRootPath
         let totalCount: Int
 
-        if sourceMode == .emlFolder {
+        if sourceMode == .appleMailLibrary {
+            if libItems.isEmpty || libRootPath.isEmpty {
+                switch MailLibraryImporter.checkAccess(at: sourceURL) {
+                case .readable(let effectiveRoot, _):
+                    if let discovered = try? MailLibraryImporter.discoverTree(at: effectiveRoot) {
+                        libRootPath = effectiveRoot.path
+                        libItems = discovered.flatMap { $0.collectSelectedMessages() }
+                    }
+                case .fullDiskAccessRequired:
+                    DispatchQueue.main.async {
+                        self.statusLabel.stringValue = "Full Disk Access required to read \(sourceURL.path)."
+                        self.appendLog("Stopped: Full Disk Access required for \(sourceURL.path).")
+                    }
+                    return
+                case .notFound:
+                    DispatchQueue.main.async {
+                        self.statusLabel.stringValue = "Apple Mail Library folder not found."
+                        self.appendLog("Stopped: Folder not found at \(sourceURL.path).")
+                    }
+                    return
+                }
+            }
+            totalCount = libItems.count
+        } else if sourceMode == .emlFolder {
             emlFiles = EMLFolderImporter.discoverMessageFiles(in: sourceURL)
             totalCount = emlFiles.count
         } else {
@@ -2283,9 +2789,14 @@ final class MainController: NSObject, NSWindowDelegate {
 
         stats.total = totalCount
         DispatchQueue.main.async {
-            self.selectedCountLabel.stringValue = (sourceMode == .olmArchive)
-                ? "Emails in Outlook .olm archive: \(totalCount)"
-                : "Emails in .eml folder: \(totalCount)"
+            switch sourceMode {
+            case .appleMailLibrary:
+                self.selectedCountLabel.stringValue = "Apple Mail Library: \(totalCount) selected emails"
+            case .olmArchive:
+                self.selectedCountLabel.stringValue = "Emails in Outlook .olm archive: \(totalCount)"
+            default:
+                self.selectedCountLabel.stringValue = "Emails in .eml folder: \(totalCount)"
+            }
             self.progressBar.maxValue = Double(totalCount)
             self.progressBar.doubleValue = 0
             self.progressLabel.stringValue = "Processed: 0 of \(totalCount)"
@@ -2293,7 +2804,13 @@ final class MainController: NSObject, NSWindowDelegate {
 
         let ocrMode = namingConfig.exportOptions.ocrMode
         let skipInline = namingConfig.exportOptions.skipInlineImages
-        let sourceTag = (sourceMode == .olmArchive) ? "OLM" : "EML"
+        let preserveStructure = namingConfig.exportOptions.preserveSourceFolderStructure
+        let sourceTag: String
+        switch sourceMode {
+        case .appleMailLibrary: sourceTag = "MailLib"
+        case .olmArchive: sourceTag = "OLM"
+        default: sourceTag = "EML"
+        }
 
         for offset in 0..<totalCount {
             let mailNum = offset + 1
@@ -2327,7 +2844,15 @@ final class MainController: NSObject, NSWindowDelegate {
             autoreleasepool {
                 let loaded: LoadedLocalMessage
                 do {
-                    if sourceMode == .emlFolder {
+                    if sourceMode == .appleMailLibrary {
+                        let pair = libItems[offset]
+                        loaded = try MailLibraryImporter.loadMessage(
+                            node: pair.node,
+                            ref: pair.ref,
+                            allowedRootPath: libRootPath,
+                            index: mailNum
+                        )
+                    } else if sourceMode == .emlFolder {
                         loaded = try EMLFolderImporter.loadMessage(from: emlFiles[offset], rootFolderURL: sourceURL, index: mailNum)
                     } else if let imp = olmImporter {
                         loaded = try imp.loadMessage(at: offset)
@@ -2335,7 +2860,14 @@ final class MainController: NSObject, NSWindowDelegate {
                         return
                     }
                 } catch {
-                    let label = (sourceMode == .emlFolder) ? emlFiles[offset].lastPathComponent : (olmImporter?.messageEntries[offset].archivePath ?? "entry \(mailNum)")
+                    let label: String
+                    if sourceMode == .appleMailLibrary {
+                        label = libItems[offset].ref.displayLabel
+                    } else if sourceMode == .emlFolder {
+                        label = emlFiles[offset].lastPathComponent
+                    } else {
+                        label = olmImporter?.messageEntries[offset].archivePath ?? "entry \(mailNum)"
+                    }
                     recordError("Import error (email \(mailNum) | \(label)): \(error.localizedDescription)")
                     return
                 }
@@ -2350,8 +2882,12 @@ final class MainController: NSObject, NSWindowDelegate {
                     self.statusLabel.stringValue = "Exporting email \(mailNum) of \(stats.total): \(shortSubj)"
                 }
 
-                // Resolve optional date-based subfolder
-                let subComponents = namingConfig.subfolders.relativeComponents(for: item.receivedDate)
+                // Resolve optional original mailbox folder hierarchy + optional date-based subfolder
+                var subComponents: [String] = []
+                if preserveStructure && !loaded.relativeFolderPath.isEmpty {
+                    subComponents.append(contentsOf: loaded.relativeFolderPath)
+                }
+                subComponents.append(contentsOf: namingConfig.subfolders.relativeComponents(for: item.receivedDate))
                 var mailDestURL = destURL
                 for comp in subComponents {
                     mailDestURL = mailDestURL.appendingPathComponent(comp, isDirectory: true)
@@ -2442,7 +2978,12 @@ final class MainController: NSObject, NSWindowDelegate {
                     }
                 }
 
-                // 3) Apply unified email received date/time to Mail PDF + all attachments
+                // 3) Report any IMAP attachments that were not downloaded locally by Apple Mail
+                for missingName in loaded.missingLocalAttachments {
+                    recordError("Attachment not downloaded locally in Apple Mail (\(tag)): \(missingName)")
+                }
+
+                // 4) Apply unified email received date/time to Mail PDF + all attachments
                 if !exportedURLs.isEmpty {
                     FileHardening.applyTimestamp(item.receivedDate, to: exportedURLs)
                 }
@@ -2913,12 +3454,26 @@ final class MainController: NSObject, NSWindowDelegate {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainController: MainController?
+    private var pendingOpenURL: URL?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let controller = MainController()
         mainController = controller
         setupMainMenu(controller: controller)
         controller.show()
+        if let pending = pendingOpenURL {
+            pendingOpenURL = nil
+            controller.openExternalSource(pending)
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard let first = urls.first else { return }
+        if let controller = mainController {
+            controller.openExternalSource(first)
+        } else {
+            pendingOpenURL = first
+        }
     }
 
     // IMPORTANT: Must return false because the main window is an NSPanel.
@@ -3015,6 +3570,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ocrMenuItem.submenu = ocrMenu
         controller.ocrModeMenuRef = ocrMenu
         flowMenu.addItem(ocrMenuItem)
+
+        let preserveStructItem = NSMenuItem(
+            title: "Preserve Original Folder Structure",
+            action: #selector(MainController.togglePreserveFolderStructureFromMenu),
+            keyEquivalent: ""
+        )
+        preserveStructItem.target = controller
+        preserveStructItem.state = savedCfg.exportOptions.preserveSourceFolderStructure ? .on : .off
+        controller.preserveFolderStructureMenuRef = preserveStructItem
+        flowMenu.addItem(preserveStructItem)
 
         let skipInlineItem = NSMenuItem(
             title: "Skip Inline Signature Images (cid:)",

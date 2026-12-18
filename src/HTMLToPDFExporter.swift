@@ -190,13 +190,15 @@ enum MIMEParser {
     }
 
     /// Quick header-only metadata extraction for .eml files (avoids decoding multi-MB bodies during folder scan).
-    static func parseHeaderMetadata(rawSource: String) -> (subject: String, from: String, date: Date?) {
+    static func parseHeaderMetadata(rawSource: String) -> (subject: String, from: String, to: String, date: Date?) {
         let normalized = rawSource.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let (headers, _) = splitHeadersAndBody(normalized)
         let subject = decodeRFC2047(headers["subject"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let from = decodeRFC2047(headers["from"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let toRaw = headers["delivered-to"] ?? headers["to"] ?? ""
+        let to = decodeRFC2047(toRaw).trimmingCharacters(in: .whitespacesAndNewlines)
         let date = (headers["date"]).flatMap { parseMessageDate($0) }
-        return (subject, from, date)
+        return (subject, from, to, date)
     }
 
     /// Parses common RFC 5322 and ISO-8601 email Date header values.

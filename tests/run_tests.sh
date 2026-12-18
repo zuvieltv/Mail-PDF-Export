@@ -229,6 +229,56 @@ if let olmFixturePath = ProcessInfo.processInfo.environment["MPE_TEST_OLM_PATH"]
     check(olmInlineAtts.count == 1 && olmInlineAtts[0].filename == "sig_logo.png", "OLMArchiveImporter tags inline CID image")
     check(olmRealAtts.count == 1 && olmRealAtts[0].filename == "Quartalsbericht.pdf", "OLMArchiveImporter extracts PDF attachment and skips smime.p7s")
     check(String(data: olmRealAtts[0].data, encoding: .ascii) == "%PDF-1.7\n", "OLMArchiveImporter inflates Deflate-compressed attachment bytes accurately")
+    check(loaded.relativeFolderPath == ["Work", "Inbox"], "OLMArchiveImporter extracts clean relativeFolderPath")
+}
+
+// 9) Apple Mail Library Direct Importer tests (IMAP UTF-7, .emlx/.partial.emlx + Attachments/, nested .mbox, Inbox & Sent preset, classic mbox)
+check(MailLibraryImporter.decodeIMAPModifiedUTF7("Entw&APw-rfe") == "Entwürfe", "MailLibraryImporter decodes IMAP Modified UTF-7 (Entwürfe)")
+check(MailLibraryImporter.decodeIMAPModifiedUTF7("Gel&APY-schte Elemente") == "Gelöschte Elemente", "MailLibraryImporter decodes IMAP Modified UTF-7 (Gelöschte Elemente)")
+check(MailLibraryImporter.decodeIMAPModifiedUTF7("A&-B") == "A&B", "MailLibraryImporter decodes IMAP UTF-7 literal ampersand (&-)")
+check(MailLibraryImporter.classifyMailboxRole("Posteingang") == .inbox, "MailLibraryImporter classifies German Posteingang as .inbox")
+check(MailLibraryImporter.classifyMailboxRole("Sent Messages") == .sent, "MailLibraryImporter classifies Sent Messages as .sent")
+check(MailLibraryImporter.classifyMailboxRole("Gelöschte Elemente") == .trash, "MailLibraryImporter classifies German Trash as .trash")
+
+if let mailLibDir = ProcessInfo.processInfo.environment["MPE_TEST_MAILLIB_DIR"] {
+    let libURL = URL(fileURLWithPath: mailLibDir, isDirectory: true)
+    let access = MailLibraryImporter.checkAccess(at: libURL)
+    if case .readable(let effRoot, let verLabel) = access {
+        check(verLabel == "V11", "MailLibraryImporter selects highest V<N> directory (V11 over V10)")
+        let roots = try! MailLibraryImporter.discoverTree(at: effRoot)
+        check(roots.count == 1, "MailLibraryImporter discovers account root under V11")
+        check(roots[0].accountName == "owner@firma.de", "MailLibraryImporter infers owner email address for UUID account folder")
+
+        // Default selection must select INBOX + nested Projekte + Sent Messages, and exclude Gelöschte Elemente
+        let selectedPairs = roots.flatMap { $0.collectSelectedMessages() }
+        check(selectedPairs.count == 3, "MailLibraryImporter Inbox & Sent default selects Inbox, nested subfolder & Sent (excludes Trash)")
+
+        // Find the .partial.emlx message inside INBOX/Projekte and verify external Attachments/42/2/Vertrag.pdf merge
+        if let projPair = selectedPairs.first(where: { $0.node.displayName == "Projekte" }) {
+            let loadedPartial = try! MailLibraryImporter.loadMessage(node: projPair.node, ref: projPair.ref, allowedRootPath: effRoot.path, index: 1)
+            check(loadedPartial.meta.subject == "Projektvertrag 2026", "MailLibraryImporter parses .partial.emlx subject")
+            check(loadedPartial.relativeFolderPath == ["owner@firma.de", "INBOX", "Projekte"], "MailLibraryImporter preserves exact Account/Inbox/Subfolder hierarchy")
+            let mergedPDF = loadedPartial.document.attachments.first { $0.filename == "Vertrag.pdf" }
+            check(mergedPDF != nil && String(data: mergedPDF!.data, encoding: .ascii) == "%PDF-1.7-EXTERNAL\n", "MailLibraryImporter merges .partial.emlx with sibling Attachments/<id>/ bytes")
+            check(loadedPartial.missingLocalAttachments.contains("NotDownloaded.pdf"), "MailLibraryImporter reports un-downloaded IMAP attachment stub cleanly")
+        } else {
+            check(false, "Expected nested Projekte mailbox under INBOX")
+        }
+    } else {
+        check(false, "Expected readable Mail Library fixture")
+    }
+}
+
+if let classicMboxDir = ProcessInfo.processInfo.environment["MPE_TEST_CLASSIC_MBOX"] {
+    let mboxURL = URL(fileURLWithPath: classicMboxDir, isDirectory: true)
+    let roots = try! MailLibraryImporter.discoverTree(at: mboxURL)
+    let pairs = roots.flatMap { $0.collectSelectedMessages() }
+    check(pairs.count == 2, "MailLibraryImporter indexes both messages in classic RFC 4155 exported .mbox")
+    if pairs.count == 2 {
+        let m1 = try! MailLibraryImporter.loadMessage(node: pairs[0].node, ref: pairs[0].ref, allowedRootPath: mboxURL.path, index: 1)
+        let m2 = try! MailLibraryImporter.loadMessage(node: pairs[1].node, ref: pairs[1].ref, allowedRootPath: mboxURL.path, index: 2)
+        check(m1.meta.subject == "Classic MBOX First" && m2.meta.subject == "Classic MBOX Second", "MailLibraryImporter slices & parses classic mbox messages cleanly")
+    }
 }
 
 print("==> All \(passed) tests passed!")
@@ -299,6 +349,65 @@ with zipfile.ZipFile(olm_path, "w") as zf:
     zf.writestr("Accounts/Work/com.microsoft.__Messages/Inbox/att_report.pdf", pdf_bytes, compress_type=zipfile.ZIP_DEFLATED)
     zf.writestr("Accounts/Work/com.microsoft.__Messages/Inbox/smime.p7s", b"SIGDATA", compress_type=zipfile.ZIP_DEFLATED)
     zf.writestr("Accounts/Work/com.microsoft.__Calendar/message_00002.xml", b"<calendar/>", compress_type=zipfile.ZIP_DEFLATED)
+
+# Build synthetic Apple Mail Library (V10 + V11) with .emlx, .partial.emlx + Attachments/, nested .mbox, Trash & classic .mbox
+maillib_dir = os.path.join(os.path.dirname(olm_path), "mail_library")
+acct_uuid = "11111111-2222-3333-4444-555555555555"
+os.makedirs(os.path.join(maillib_dir, "V10"), exist_ok=True)
+inbox_msgs = os.path.join(maillib_dir, "V11", acct_uuid, "INBOX.mbox", "DATA-UUID", "Data", "0", "Messages")
+proj_msgs = os.path.join(maillib_dir, "V11", acct_uuid, "INBOX.mbox", "Projekte.mbox", "DATA-UUID", "Data", "1", "Messages")
+proj_atts = os.path.join(maillib_dir, "V11", acct_uuid, "INBOX.mbox", "Projekte.mbox", "DATA-UUID", "Data", "1", "Attachments", "42", "2")
+sent_msgs = os.path.join(maillib_dir, "V11", acct_uuid, "Sent Messages.mbox", "DATA-UUID", "Data", "0", "Messages")
+trash_msgs = os.path.join(maillib_dir, "V11", acct_uuid, "Gel&APY-schte Elemente.mbox", "DATA-UUID", "Data", "0", "Messages")
+for d in [inbox_msgs, proj_msgs, proj_atts, sent_msgs, trash_msgs]:
+    os.makedirs(d, exist_ok=True)
+
+def write_emlx(path, raw_text):
+    b = raw_text.encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(f"{len(b)}\n".encode("ascii") + b + b'<?xml version="1.0"?><plist></plist>')
+
+write_emlx(os.path.join(inbox_msgs, "10.emlx"),
+    "From: Kunde <kunde@client.de>\r\nTo: Owner <owner@firma.de>\r\nDate: Mon, 01 Dec 2026 09:00:00 +0100\r\nSubject: Posteingang Test\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHallo Inbox\r\n")
+
+write_emlx(os.path.join(sent_msgs, "20.emlx"),
+    "From: Owner <owner@firma.de>\r\nTo: Kunde <kunde@client.de>\r\nDate: Tue, 02 Dec 2026 11:00:00 +0100\r\nSubject: Gesendet Test\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHallo Gesendet\r\n")
+
+write_emlx(os.path.join(trash_msgs, "30.emlx"),
+    "From: Spam <spam@bad.example>\r\nTo: Owner <owner@firma.de>\r\nDate: Wed, 03 Dec 2026 12:00:00 +0100\r\nSubject: Papierkorb Mail\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nShould be skipped\r\n")
+
+partial_raw = (
+    "From: Partner <partner@example.de>\r\n"
+    "To: Owner <owner@firma.de>\r\n"
+    "Date: Thu, 04 Dec 2026 15:30:00 +0100\r\n"
+    "Subject: Projektvertrag 2026\r\n"
+    "MIME-Version: 1.0\r\n"
+    "Content-Type: multipart/mixed; boundary=\"PB\"\r\n\r\n"
+    "--PB\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Anbei der Vertrag.</p>\r\n"
+    "--PB\r\nContent-Type: application/pdf; name=\"Vertrag.pdf\"\r\nContent-Disposition: attachment; filename=\"Vertrag.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
+    "--PB\r\nContent-Type: application/pdf; name=\"NotDownloaded.pdf\"\r\nContent-Disposition: attachment; filename=\"NotDownloaded.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\n\r\n"
+    "--PB--\r\n"
+)
+write_emlx(os.path.join(proj_msgs, "42.partial.emlx"), partial_raw)
+with open(os.path.join(proj_atts, "Vertrag.pdf"), "wb") as f:
+    f.write(b"%PDF-1.7-EXTERNAL\n")
+
+classic_mbox_bundle = os.path.join(os.path.dirname(olm_path), "ExportedArchive.mbox")
+os.makedirs(classic_mbox_bundle, exist_ok=True)
+with open(os.path.join(classic_mbox_bundle, "mbox"), "w", encoding="utf-8") as f:
+    f.write(
+        "From sender1@example.com Mon Dec 01 10:00:00 2026\n"
+        "From: Sender One <sender1@example.com>\n"
+        "Subject: Classic MBOX First\n"
+        "Date: Mon, 01 Dec 2026 10:00:00 +0100\n\n"
+        "First message body.\n"
+        ">From escaped line.\n\n"
+        "From sender2@example.com Tue Dec 02 11:00:00 2026\n"
+        "From: Sender Two <sender2@example.com>\n"
+        "Subject: Classic MBOX Second\n"
+        "Date: Tue, 02 Dec 2026 11:00:00 +0100\n\n"
+        "Second message body.\n"
+    )
 PYEOF
 
 swiftc \
@@ -306,10 +415,11 @@ swiftc \
   "$ROOT_DIR/src/ExportOptions.swift" \
   "$ROOT_DIR/src/HTMLToPDFExporter.swift" \
   "$ROOT_DIR/src/LocalMailImporter.swift" \
+  "$ROOT_DIR/src/MailLibraryImporter.swift" \
   "$ROOT_DIR/src/NamingEngine.swift" \
   "$ROOT_DIR/src/PDFOCREngine.swift" \
   "$ROOT_DIR/src/MailPDFExport.swift" \
   "$TMP_DIR/main.swift" \
   -o "$TMP_DIR/mpe-tests"
 
-MPE_TEST_EML_DIR="$EML_FIXTURE_DIR" MPE_TEST_OLM_PATH="$TMP_DIR/sample.olm" "$TMP_DIR/mpe-tests"
+MPE_TEST_EML_DIR="$EML_FIXTURE_DIR" MPE_TEST_OLM_PATH="$TMP_DIR/sample.olm" MPE_TEST_MAILLIB_DIR="$TMP_DIR/mail_library" MPE_TEST_CLASSIC_MBOX="$TMP_DIR/ExportedArchive.mbox" "$TMP_DIR/mpe-tests"
