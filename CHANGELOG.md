@@ -2,6 +2,12 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [3.2.1] - 2026-12-19
+
+### Fixed
+- **Crash Fix (`EXC_BAD_ACCESS` in `-[NSConcretePrintOperation _finishModalOperation]`):** Fixed a rare use-after-free crash during multi-hour exports of tens of thousands of emails when a single huge HTML email exceeded the 18-second PDF print timeout while `NSConcretePrintOperation` was still finishing on its background thread. `SingleRenderJob` now holds a balanced `Unmanaged.passRetained` reference across the `unsafe_unretained` `NSPrintOperation` delegate callback and defers `WKWebView` / `NSWindow` teardown until `printOperationDidRun` safely completes on the main thread.
+- **More Generous Print Timeout for Huge Emails:** Increased the HTML-to-PDF render timeout from `18s` to `35s` (40s semaphore) with thread-safe error handoff (`NSLock` result box) so massive multi-page newsletters finish cleanly without timing out.
+
 ## [3.2] - 2026-12-18
 
 ### Improved — Massive-Archive Reliability (140,000+ Emails) & Attachment Discovery

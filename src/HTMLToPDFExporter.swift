@@ -777,22 +777,33 @@ final class HTMLToPDFExporter {
     /// Renders an HTML string into a paginated A4 vector PDF preserving selectable text & clickable links.
     /// Safe to call from a background worker queue (dispatches WebKit work onto main thread).
     static func renderHTMLToPDF(html: String, destinationURL: URL) throws {
+        final class ResultBox {
+            private let lock = NSLock()
+            private var error: Error?
+            func set(_ err: Error?) {
+                lock.lock(); error = err; lock.unlock()
+            }
+            func get() -> Error? {
+                lock.lock(); defer { lock.unlock() }; return error
+            }
+        }
+
         let sema = DispatchSemaphore(value: 0)
-        var renderError: Error?
+        let resultBox = ResultBox()
 
         DispatchQueue.main.async {
             let job = SingleRenderJob(html: html, destinationURL: destinationURL) { err in
-                renderError = err
+                resultBox.set(err)
                 sema.signal()
             }
             job.start()
         }
 
-        let waitResult = sema.wait(timeout: .now() + 20.0)
+        let waitResult = sema.wait(timeout: .now() + 40.0)
         if waitResult == .timedOut {
             throw HTMLToPDFError.timeout
         }
-        if let err = renderError {
+        if let err = resultBox.get() {
             throw err
         }
         guard FileManager.default.fileExists(atPath: destinationURL.path) else {
@@ -808,7 +819,9 @@ final class HTMLToPDFExporter {
         private let completion: (Error?) -> Void
         private var offscreenWindow: NSWindow?
         private var webView: WKWebView?
+        private var activePrintOp: NSPrintOperation?
         private var exportStarted = false
+        private var printOpInFlight = false
         private var finished = false
 
         init(html: String, destinationURL: URL, completion: @escaping (Error?) -> Void) {
@@ -850,8 +863,8 @@ final class HTMLToPDFExporter {
                 self.exportPDF()
             }
 
-            // Hard safety timeout on main queue
-            DispatchQueue.main.asyncAfter(deadline: .now() + 18.0) { [weak self] in
+            // Hard safety timeout on main queue (35s accommodates huge multi-page HTML emails)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 35.0) { [weak self] in
                 self?.finish(error: HTMLToPDFError.timeout)
             }
         }
@@ -904,7 +917,14 @@ final class HTMLToPDFExporter {
             printOp.showsProgressPanel = false
 
             if let win = offscreenWindow {
-                printOp.runModal(for: win, delegate: self, didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: nil)
+                // Retain `self` across NSConcretePrintOperation's unsafe_unretained delegate callback
+                // (which fires on a background NSThread) so even if a timeout triggers finish(),
+                // `self`, `webView`, `offscreenWindow`, and `activePrintOp` stay alive until
+                // printOperationDidRun completes safely.
+                printOpInFlight = true
+                activePrintOp = printOp
+                let retainedCtx = Unmanaged.passRetained(self).toOpaque()
+                printOp.runModal(for: win, delegate: self, didRun: #selector(printOperationDidRun(_:success:contextInfo:)), contextInfo: retainedCtx)
             } else {
                 fallbackCreatePDF(wv)
             }
@@ -912,14 +932,24 @@ final class HTMLToPDFExporter {
 
         @objc private func printOperationDidRun(_ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
             // NSConcretePrintOperation may invoke didRunSelector on a background NSThread —
-            // always marshal back to the main thread before touching WKWebView / NSWindow!
-            if !Thread.isMainThread {
-                DispatchQueue.main.async { [weak self] in
-                    self?.handlePrintOperationFinished(success: success)
+            // always marshal back to the main thread before touching WKWebView / NSWindow
+            // and release the balanced Unmanaged retain only after cleanup/handling completes.
+            let rawCtx = contextInfo
+            DispatchQueue.main.async {
+                defer {
+                    if let ptr = rawCtx {
+                        Unmanaged<SingleRenderJob>.fromOpaque(ptr).release()
+                    }
                 }
-                return
+                self.printOpInFlight = false
+                self.activePrintOp = nil
+                if self.finished {
+                    // Timeout fired earlier; now it is 100% safe to release WebView & NSWindow on main thread.
+                    self.cleanupResources()
+                    return
+                }
+                self.handlePrintOperationFinished(success: success)
             }
-            handlePrintOperationFinished(success: success)
         }
 
         private func handlePrintOperationFinished(success: Bool) {
@@ -953,6 +983,15 @@ final class HTMLToPDFExporter {
             }
         }
 
+        private func cleanupResources() {
+            webView?.stopLoading()
+            webView?.navigationDelegate = nil
+            webView = nil
+            offscreenWindow?.orderOut(nil)
+            offscreenWindow = nil
+            activePrintOp = nil
+        }
+
         private func finish(error: Error?) {
             if !Thread.isMainThread {
                 DispatchQueue.main.async { [weak self] in
@@ -962,10 +1001,10 @@ final class HTMLToPDFExporter {
             }
             guard !finished else { return }
             finished = true
-            webView?.navigationDelegate = nil
-            webView = nil
-            offscreenWindow?.orderOut(nil)
-            offscreenWindow = nil
+            // Defer WebView/NSWindow teardown if NSConcretePrintOperation is still running on a background thread.
+            if !printOpInFlight {
+                cleanupResources()
+            }
             SingleRenderJob.activeJobs.remove(self)
             completion(error)
         }

@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v3.2) — Quick Start Guide & Help
+Mail-PDF-Export (v3.2.1) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports emails and attachments as searchable, organized PDFs from:
@@ -1430,7 +1430,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 3.2  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 3.2.1  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
