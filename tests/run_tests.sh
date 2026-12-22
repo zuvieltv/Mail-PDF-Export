@@ -302,6 +302,48 @@ if let classicMboxDir = ProcessInfo.processInfo.environment["MPE_TEST_CLASSIC_MB
     }
 }
 
+// 11) v3.3 Inline image downscaling, lightweight timeout fallback HTML & Remove Emojis rule
+do {
+    let w = 2200, h = 1600
+    if let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil,
+        pixelsWide: w,
+        pixelsHigh: h,
+        bitsPerSample: 8,
+        samplesPerPixel: 4,
+        hasAlpha: true,
+        isPlanar: false,
+        colorSpaceName: .deviceRGB,
+        bytesPerRow: w * 4,
+        bitsPerPixel: 32
+    ), let ptr = rep.bitmapData {
+        for i in stride(from: 0, to: w * h * 4, by: 4) {
+            ptr[i] = UInt8((i / 4) & 0xFF)
+            ptr[i + 1] = UInt8(((i / 4) >> 3) & 0xFF)
+            ptr[i + 2] = UInt8(((i / 4) >> 6) & 0xFF)
+            ptr[i + 3] = 255
+        }
+        if let rawTIFF = rep.representation(using: .tiff, properties: [:]) {
+            check(rawTIFF.count > 512 * 1024, "Synthetic high-res image fixture exceeds 512 KB threshold")
+            let dataURL = MIMEParser.makeInlineImageDataURL(data: rawTIFF, mimeType: "image/tiff", maxPixelDimension: 1200)
+            check(dataURL.hasPrefix("data:image/jpeg;base64,"), "makeInlineImageDataURL downscales huge inline image to compact JPEG data URL")
+            check(dataURL.utf8.count < rawTIFF.count / 5, "Downscaled inline JPEG data URL is >5x smaller than raw high-res image")
+        } else {
+            check(false, "Failed to create synthetic TIFF fixture")
+        }
+    }
+}
+
+let hugeB64 = String(repeating: "A", count: 80_000)
+let heavyHTML = "<html><body><h1>Gallery Preview</h1><img src=\"data:image/jpeg;base64,\(hugeB64)\"><a href=\"https://example.org/book\">View Book</a></body></html>"
+let liteHTML = MIMEParser.buildLightweightFallbackHTML(from: heavyHTML)
+check(!liteHTML.contains(hugeB64), "buildLightweightFallbackHTML strips oversized >64 KB inline data: image blobs")
+check(liteHTML.contains("https://example.org/book") && liteHTML.contains("Gallery Preview"), "buildLightweightFallbackHTML preserves headings and clickable links")
+
+let emojiCleaned = NamingEngine.stripEmojisAndSpecialSymbols("🔰 La Newsletter — 8½ … „Test“ für Ärzte")
+check(!emojiCleaned.contains("🔰") && !emojiCleaned.contains("…") && !emojiCleaned.contains("„"), "stripEmojisAndSpecialSymbols removes emojis, ellipsis & curly quotes")
+check(emojiCleaned.contains("La Newsletter - 8") && emojiCleaned.contains("für Ärzte"), "stripEmojisAndSpecialSymbols preserves German umlauts and normal dashes")
+
 print("==> All \(passed) tests passed!")
 EOF
 

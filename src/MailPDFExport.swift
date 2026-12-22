@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 // MARK: - Embedded English Quick-Start Guide & Help
 
 private let englishReadmeText = """
-Mail-PDF-Export (v3.2.1) — Quick Start Guide & Help
+Mail-PDF-Export (v3.3) — Quick Start Guide & Help
 
 OVERVIEW
 Mail-PDF-Export exports emails and attachments as searchable, organized PDFs from:
@@ -1430,7 +1430,7 @@ final class MainController: NSObject, NSWindowDelegate {
         let titleLabel = NSTextField(labelWithString: "Mail-PDF-Export")
         titleLabel.font = NSFont.systemFont(ofSize: 18, weight: .bold)
 
-        let subtitleLabel = NSTextField(labelWithString: "Version 3.2.1  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
+        let subtitleLabel = NSTextField(labelWithString: "Version 3.3  •  Apple Mail, Mail Library (~/Library/Mail), Outlook (.olm) & .eml PDF Export (100% local)")
         subtitleLabel.font = NSFont.systemFont(ofSize: 11.5)
         subtitleLabel.textColor = .secondaryLabelColor
 
@@ -2718,41 +2718,84 @@ final class MainController: NSObject, NSWindowDelegate {
         mailLibraryRootPath: String = ""
     ) {
         var stats = ExportStats()
+        let statsLock = NSLock()
         var abortedByUser = false
         var errorRecords: [String] = []
         var missingLocalRecords: [String] = []
 
+        // Parallel Vision-OCR queue (2 concurrent jobs on Apple Silicon Neural Engine / performance cores)
+        let ocrQueue = DispatchQueue(label: "local.mail-pdf-export.ocr", qos: .utility, attributes: .concurrent)
+        let ocrSlots = DispatchSemaphore(value: 2)
+        let ocrGroup = DispatchGroup()
+
         let shortDateFmt = DateFormatter()
         shortDateFmt.dateFormat = "yyyy-MM-dd"
 
+        func snapshotStats() -> ExportStats {
+            statsLock.lock()
+            defer { statsLock.unlock() }
+            return stats
+        }
+
         func recordError(_ message: String) {
+            statsLock.lock()
             stats.errCount += 1
             errorRecords.append(message)
+            statsLock.unlock()
             appendLog(message)
         }
 
         func recordMissingLocalAttachment(_ message: String) {
+            statsLock.lock()
             stats.missingLocalCount += 1
             missingLocalRecords.append(message)
+            statsLock.unlock()
             appendLog("[Not on disk] \(message)")
         }
 
-        func runOCROnPDF(url: URL, relPath: String, contextLabel: String) {
-            DispatchQueue.main.async {
-                self.statusLabel.stringValue = "Running OCR on \(url.lastPathComponent)…"
+        func scheduleOCROnPDF(url: URL, relPath: String, contextLabel: String, timestamp: Date) {
+            // Bounded backpressure: up to 2 OCR jobs run concurrently while the main worker keeps exporting PDFs
+            ocrSlots.wait()
+            if readPausedAndCancelled().cancelled {
+                ocrSlots.signal()
+                FileHardening.applyTimestamp(timestamp, to: [url])
+                return
             }
-            do {
-                let ocrRes = try PDFOCREngine.embedSearchableOCR(in: url)
-                if ocrRes.modifiedFile {
-                    stats.ocrCount += 1
-                    appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relPath)")
+            ocrGroup.enter()
+            ocrQueue.async {
+                defer {
+                    FileHardening.applyTimestamp(timestamp, to: [url])
+                    ocrSlots.signal()
+                    ocrGroup.leave()
                 }
-            } catch {
-                appendLog("OCR warning (\(contextLabel)): \(error.localizedDescription)")
+                autoreleasepool {
+                    do {
+                        let ocrRes = try PDFOCREngine.embedSearchableOCR(in: url)
+                        if ocrRes.modifiedFile {
+                            statsLock.lock()
+                            stats.ocrCount += 1
+                            let snap = stats
+                            statsLock.unlock()
+                            self.appendLog("OCR added (\(ocrRes.linesAdded) lines): \(relPath)")
+                            DispatchQueue.main.async {
+                                self.statsLabel.stringValue = snap.formattedSummary
+                            }
+                        }
+                    } catch {
+                        self.appendLog("OCR warning (\(contextLabel)): \(error.localizedDescription)")
+                    }
+                }
             }
         }
 
         defer {
+            // Drain any remaining in-flight background OCR jobs cleanly before writing final reports & summary
+            DispatchQueue.main.async {
+                self.statusLabel.stringValue = "Finishing remaining background OCR jobs…"
+            }
+            ocrGroup.wait()
+
+            let finalStats = snapshotStats()
             let tsFmt = DateFormatter()
             tsFmt.dateFormat = "yyyy-MM-dd_HH-mm-ss"
             let nowStamp = tsFmt.string(from: Date())
@@ -2765,7 +2808,7 @@ final class MainController: NSObject, NSWindowDelegate {
                 let header = """
                 Mail-PDF-Export Error Report (\(nowStamp))
                 Source: \(sourceMode.displayName) (\(sourceURL.path))
-                Processed: \(stats.processed) of \(stats.total) | PDFs: \(stats.okPdf) | Attachments: \(stats.okAttach) | OCR: \(stats.ocrCount) | Skipped: \(stats.skippedCount) | Not on disk: \(stats.missingLocalCount) | Errors: \(stats.errCount)
+                Processed: \(finalStats.processed) of \(finalStats.total) | PDFs: \(finalStats.okPdf) | Attachments: \(finalStats.okAttach) | OCR: \(finalStats.ocrCount) | Skipped: \(finalStats.skippedCount) | Not on disk: \(finalStats.missingLocalCount) | Errors: \(finalStats.errCount)
                 --------------------------------------------------------------------------------
                 """
                 let reportBody = header + "\n" + errorRecords.joined(separator: "\n") + "\n"
@@ -2781,7 +2824,7 @@ final class MainController: NSObject, NSWindowDelegate {
                 Mail-PDF-Export — Attachments Not Downloaded Locally in Apple Mail (\(nowStamp))
                 Source: \(sourceMode.displayName) (\(sourceURL.path))
                 Note: The email PDFs themselves were exported cleanly. These IMAP attachments were not stored locally on disk (e.g. Apple Mail "Download Attachments: Recent").
-                Total not on disk: \(stats.missingLocalCount)
+                Total not on disk: \(finalStats.missingLocalCount)
                 --------------------------------------------------------------------------------
                 """
                 let reportBody = header + "\n" + missingLocalRecords.joined(separator: "\n") + "\n"
@@ -2804,18 +2847,18 @@ final class MainController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async {
                 self.window.level = .normal
                 self.updateButtonStates()
-                self.statsLabel.stringValue = stats.formattedSummary
+                self.statsLabel.stringValue = finalStats.formattedSummary
                 if let reportName = errorReportPath {
                     self.appendLog("Saved error report: \(reportName)")
                 }
                 if let missingName = missingReportPath {
                     self.appendLog("Saved list of attachments not on disk: \(missingName)")
                 }
-                let summaryParts = "\(stats.okPdf) PDFs, \(stats.okAttach) attachments, \(stats.ocrCount) OCR, \(stats.skippedCount) skipped, \(stats.missingLocalCount) not on disk, \(stats.errCount) errors"
+                let summaryParts = "\(finalStats.okPdf) PDFs, \(finalStats.okAttach) attachments, \(finalStats.ocrCount) OCR, \(finalStats.skippedCount) skipped, \(finalStats.missingLocalCount) not on disk, \(finalStats.errCount) errors"
                 if wasCancelled || abortedByUser {
-                    self.statusLabel.stringValue = "Export stopped early (\(stats.processed) of \(stats.total) emails processed)."
+                    self.statusLabel.stringValue = "Export stopped early (\(finalStats.processed) of \(finalStats.total) emails processed)."
                     self.appendLog("Stopped early: \(summaryParts).")
-                } else if stats.total > 0 {
+                } else if finalStats.total > 0 {
                     self.statusLabel.stringValue = "Export complete (\(summaryParts))."
                     self.appendLog("Export complete: \(summaryParts).")
                 }
@@ -2930,8 +2973,9 @@ final class MainController: NSObject, NSWindowDelegate {
                     stateLock.lock()
                     isActuallyPaused = true
                     stateLock.unlock()
-                    let doneNow = stats.processed
-                    let totalNow = stats.total
+                    let snap = snapshotStats()
+                    let doneNow = snap.processed
+                    let totalNow = snap.total
                     appendLog("Paused after email \(doneNow) of \(totalNow).")
                     DispatchQueue.main.async {
                         self.window.level = .normal
@@ -2956,10 +3000,12 @@ final class MainController: NSObject, NSWindowDelegate {
             }
 
             if skipExisting && resumeStore.contains(resumeKey) {
+                statsLock.lock()
                 stats.skippedCount += 1
                 stats.processed = mailNum
-                if stats.skippedCount % 250 == 0 || mailNum == totalCount {
-                    let snap = stats
+                let snap = stats
+                statsLock.unlock()
+                if snap.skippedCount % 250 == 0 || mailNum == totalCount {
                     DispatchQueue.main.async {
                         self.progressLabel.stringValue = "Processed: \(snap.processed) of \(snap.total)"
                         self.progressBar.doubleValue = Double(snap.processed)
@@ -3059,16 +3105,23 @@ final class MainController: NSObject, NSWindowDelegate {
 
                 var exportedURLs: [URL] = []
 
-                // 1) Render HTML-to-PDF (preserving clickable links & inline cid: images)
+                // 1) Render HTML-to-PDF (preserving clickable links & downscaled inline cid: images, with lightweight fallback on timeout)
                 do {
-                    try HTMLToPDFExporter.renderHTMLToPDF(html: parsed.htmlBody, destinationURL: pdfURL)
+                    let usedFallback = try HTMLToPDFExporter.renderHTMLToPDFWithFallback(html: parsed.htmlBody, destinationURL: pdfURL)
+                    statsLock.lock()
                     stats.okPdf += 1
+                    statsLock.unlock()
                     pdfSucceeded = true
-                    exportedURLs.append(pdfURL)
-                    appendLog("Saved PDF (\(sourceTag)): \(relSubPrefix)\(pdfFileName)")
+                    if usedFallback {
+                        appendLog("Saved PDF (\(sourceTag), lightweight fallback): \(relSubPrefix)\(pdfFileName)")
+                    } else {
+                        appendLog("Saved PDF (\(sourceTag)): \(relSubPrefix)\(pdfFileName)")
+                    }
 
                     if ocrMode.appliesToMail {
-                        runOCROnPDF(url: pdfURL, relPath: "\(relSubPrefix)\(pdfFileName)", contextLabel: tag)
+                        scheduleOCROnPDF(url: pdfURL, relPath: "\(relSubPrefix)\(pdfFileName)", contextLabel: tag, timestamp: item.receivedDate)
+                    } else {
+                        exportedURLs.append(pdfURL)
                     }
                 } catch {
                     recordError("HTML-to-PDF error (\(tag)): \(error.localizedDescription)")
@@ -3099,12 +3152,15 @@ final class MainController: NSObject, NSWindowDelegate {
 
                     do {
                         try mimeAtt.data.write(to: attURL, options: .atomic)
+                        statsLock.lock()
                         stats.okAttach += 1
-                        exportedURLs.append(attURL)
+                        statsLock.unlock()
                         appendLog("Saved attachment: \(relSubPrefix)\(attURL.lastPathComponent)")
 
                         if ocrMode.appliesToAttachments && attURL.pathExtension.lowercased() == "pdf" {
-                            runOCROnPDF(url: attURL, relPath: "\(relSubPrefix)\(attURL.lastPathComponent)", contextLabel: "attachment \(attIdx) | \(tag)")
+                            scheduleOCROnPDF(url: attURL, relPath: "\(relSubPrefix)\(attURL.lastPathComponent)", contextLabel: "attachment \(attIdx) | \(tag)", timestamp: item.receivedDate)
+                        } else {
+                            exportedURLs.append(attURL)
                         }
                     } catch {
                         recordError("Attachment \(attIdx) write error (\(tag)): \(error.localizedDescription)")
@@ -3116,7 +3172,7 @@ final class MainController: NSObject, NSWindowDelegate {
                     recordMissingLocalAttachment("\(tag): \(missingName)")
                 }
 
-                // 4) Apply unified email received date/time to Mail PDF + all attachments
+                // 4) Apply unified email received date/time to non-OCR files immediately (OCR jobs apply timestamp on completion)
                 if !exportedURLs.isEmpty {
                     FileHardening.applyTimestamp(item.receivedDate, to: exportedURLs)
                 }
@@ -3126,8 +3182,10 @@ final class MainController: NSObject, NSWindowDelegate {
                 resumeStore.markCompleted(resumeKey)
             }
 
+            statsLock.lock()
             stats.processed = mailNum
             let snap = stats
+            statsLock.unlock()
             DispatchQueue.main.async {
                 self.progressLabel.stringValue = "Processed: \(snap.processed) of \(snap.total)"
                 self.progressBar.doubleValue = Double(snap.processed)

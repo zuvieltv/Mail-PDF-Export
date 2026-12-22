@@ -611,7 +611,7 @@ final class OLMArchiveImporter {
                 let isInlineImage = effectiveMime.hasPrefix("image/") && (!cid.isEmpty && (referencedCID || rawAtt.isInline))
 
                 if !cid.isEmpty && effectiveMime.hasPrefix("image/") && !attData.isEmpty {
-                    cidMap[cid] = "data:\(effectiveMime);base64,\(attData.base64EncodedString())"
+                    cidMap[cid] = MIMEParser.makeInlineImageDataURL(data: attData, mimeType: effectiveMime)
                 }
 
                 attachments.append(MIMEAttachment(

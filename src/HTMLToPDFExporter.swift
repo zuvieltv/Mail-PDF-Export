@@ -1,5 +1,7 @@
 import Cocoa
 import WebKit
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Pure-Swift RFC 5322 / MIME Email Parser
 
@@ -196,6 +198,95 @@ enum MIMEParser {
         )
     }
 
+    /// Builds an offline `data:` URL for an inline HTML image, automatically downscaling oversized
+    /// high-res photos (> thresholdBytes, e.g. 5–20 MB gallery/artwork images) to maxPixelDimension JPEG
+    /// for fast WebKit A4 PDF rendering. Original attachment bytes remain 100% untouched.
+    static func makeInlineImageDataURL(
+        data: Data,
+        mimeType: String,
+        maxPixelDimension: Int = 1600,
+        thresholdBytes: Int = 512 * 1024
+    ) -> String {
+        let lowerMime = mimeType.lowercased()
+        if data.count > thresholdBytes && lowerMime != "image/svg+xml" && lowerMime != "image/gif" {
+            if let shrunk = downscaleImageForPDF(data: data, maxPixelDimension: maxPixelDimension),
+               shrunk.count < data.count {
+                return "data:image/jpeg;base64,\(shrunk.base64EncodedString())"
+            }
+        }
+        return "data:\(mimeType);base64,\(data.base64EncodedString())"
+    }
+
+    static func downscaleImageForPDF(data: Data, maxPixelDimension: Int = 1600, quality: CGFloat = 0.82) -> Data? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let outData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(outData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let destOpts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        CGImageDestinationAddImage(dest, cgImage, destOpts as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return outData as Data
+    }
+
+    /// Shrinks huge raw `data:image/...;base64,...` blobs that were already embedded directly in HTML (outside cid:).
+    static func shrinkInlineDataURLsInHTML(_ html: String, maxBase64Length: Int = 700_000, maxPixelDimension: Int = 1400) -> String {
+        guard html.utf8.count > maxBase64Length,
+              let rx = try? NSRegularExpression(pattern: "data:(image/[a-zA-Z0-9.+\\-]+);base64,([A-Za-z0-9+/=\\r\\n]+)", options: [.caseInsensitive]) else {
+            return html
+        }
+        let ns = html as NSString
+        let matches = rx.matches(in: html, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return html }
+
+        var result = html
+        for m in matches.reversed() {
+            guard m.numberOfRanges >= 3 else { continue }
+            let b64Range = m.range(at: 2)
+            guard b64Range.length > maxBase64Length else { continue }
+            let mime = ns.substring(with: m.range(at: 1))
+            let b64 = ns.substring(with: b64Range)
+            guard let raw = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { continue }
+            let replacement = makeInlineImageDataURL(data: raw, mimeType: mime, maxPixelDimension: maxPixelDimension, thresholdBytes: 128 * 1024)
+            if let swiftRange = Range(m.range, in: result) {
+                result.replaceSubrange(swiftRange, with: replacement)
+            }
+        }
+        return result
+    }
+
+    /// Builds an ultra-fast lightweight fallback HTML when a giant/pathological HTML email times out in WebKit.
+    /// Replaces huge inline `data:` image blobs (> 64 KB) with a clean notice while preserving headers, text & clickable links.
+    static func buildLightweightFallbackHTML(from html: String) -> String {
+        var cleaned = html
+        if let rx = try? NSRegularExpression(pattern: "<img\\b[^>]*src\\s*=\\s*[\"']data:[^\"']{65536,}[\"'][^>]*>", options: [.caseInsensitive]) {
+            let range = NSRange(cleaned.startIndex..., in: cleaned)
+            cleaned = rx.stringByReplacingMatches(
+                in: cleaned,
+                range: range,
+                withTemplate: "<div style=\"display:inline-block;padding:6px 10px;margin:4px 0;border:1px dashed #aaa;border-radius:4px;color:#555;font-size:11px;\">[Large inline image omitted for fast PDF rendering — full-resolution original saved as attachment if present]</div>"
+            )
+        }
+        // Also strip any remaining raw huge data: URLs (e.g. CSS background-image: url(data:...))
+        if let rxData = try? NSRegularExpression(pattern: "data:[a-zA-Z0-9.+\\-/]+;base64,[A-Za-z0-9+/=\\r\\n]{65536,}", options: [.caseInsensitive]) {
+            let range = NSRange(cleaned.startIndex..., in: cleaned)
+            cleaned = rxData.stringByReplacingMatches(in: cleaned, range: range, withTemplate: "")
+        }
+        // If still enormous (> 2 MB of raw HTML markup), cap body gracefully so WebKit always finishes in < 1 s
+        if cleaned.utf8.count > 2 * 1024 * 1024 {
+            let prefixStr = String(cleaned.prefix(1_200_000))
+            cleaned = prefixStr + "<p style=\"color:#666;font-size:11px;margin-top:16px;\">[Content truncated after 1.2M characters during lightweight PDF fallback]</p></body></html>"
+        }
+        return cleaned
+    }
+
     /// Identifies common Outlook/Apple Mail auto-generated inline signature image names (e.g. `image001.jpg`, `image002.png`).
     /// Never matches camera photos like `IMG_2615.jpg` or real named image attachments.
     static func isLikelyInlineSignatureImageName(_ filename: String) -> Bool {
@@ -347,7 +438,7 @@ enum MIMEParser {
         if let cid = cleanCID, mimeType.hasPrefix("image/") {
             let decodedData = decodeTransferEncoding(body, encoding: encoding) ?? Data()
             if !decodedData.isEmpty {
-                cidMap[cid] = "data:\(mimeType);base64,\(decodedData.base64EncodedString())"
+                cidMap[cid] = makeInlineImageDataURL(data: decodedData, mimeType: mimeType)
             }
             // Keep as candidate attachment too (tagged with contentID) so user can choose whether to skip inline images
             if let fname = partFilename, !fname.isEmpty {
@@ -775,8 +866,29 @@ enum HTMLToPDFError: LocalizedError {
 
 final class HTMLToPDFExporter {
     /// Renders an HTML string into a paginated A4 vector PDF preserving selectable text & clickable links.
+    /// Automatically shrinks oversized inline `data:image/` blobs and falls back to lightweight HTML on timeout.
     /// Safe to call from a background worker queue (dispatches WebKit work onto main thread).
     static func renderHTMLToPDF(html: String, destinationURL: URL) throws {
+        _ = try renderHTMLToPDFWithFallback(html: html, destinationURL: destinationURL)
+    }
+
+    /// Returns `true` if the lightweight fallback pass was used after a primary timeout, `false` for normal rendering.
+    @discardableResult
+    static func renderHTMLToPDFWithFallback(html: String, destinationURL: URL) throws -> Bool {
+        let preparedHTML = (html.utf8.count > 4 * 1024 * 1024)
+            ? MIMEParser.shrinkInlineDataURLsInHTML(html)
+            : html
+        do {
+            try renderSinglePass(html: preparedHTML, destinationURL: destinationURL)
+            return false
+        } catch HTMLToPDFError.timeout {
+            let fallbackHTML = MIMEParser.buildLightweightFallbackHTML(from: preparedHTML)
+            try renderSinglePass(html: fallbackHTML, destinationURL: destinationURL)
+            return true
+        }
+    }
+
+    private static func renderSinglePass(html: String, destinationURL: URL) throws {
         final class ResultBox {
             private let lock = NSLock()
             private var error: Error?

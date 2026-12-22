@@ -834,7 +834,7 @@ enum MailLibraryImporter {
                         pattern: "cid:[^\"'\\s>]*\(NSRegularExpression.escapedPattern(for: stem))[^\"'\\s>]*",
                         options: [.caseInsensitive]
                     ) {
-                        let dataURL = "data:\(ext.mimeType);base64,\(ext.data.base64EncodedString())"
+                        let dataURL = MIMEParser.makeInlineImageDataURL(data: ext.data, mimeType: ext.mimeType)
                         let range = NSRange(updatedHTML.startIndex..., in: updatedHTML)
                         updatedHTML = regex.stringByReplacingMatches(
                             in: updatedHTML,

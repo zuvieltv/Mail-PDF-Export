@@ -100,6 +100,7 @@ enum NamingRuleAction: String, Codable, CaseIterable {
     case trimLength = "trim_length"
     case diacriticsAscii = "diacritics_ascii"
     case replaceSpaces = "replace_spaces"
+    case stripEmojis = "strip_emojis"
 
     var displayName: String {
         switch self {
@@ -110,6 +111,7 @@ enum NamingRuleAction: String, Codable, CaseIterable {
         case .trimLength: return "Trim / Max Length"
         case .diacriticsAscii: return "Diacritics & Umlauts (ASCII)"
         case .replaceSpaces: return "Replace Spaces"
+        case .stripEmojis: return "Remove Emojis & Symbols"
         }
     }
 }
@@ -208,6 +210,8 @@ struct NamingRule: Codable, Equatable {
             return expandGermanUmlauts ? "ASCII (ä→ae, ö→oe, ü→ue, ß→ss)" : "Remove Diacritics (é→e)"
         case .replaceSpaces:
             return "Spaces → \"\(replaceText.isEmpty ? "_" : replaceText)\""
+        case .stripEmojis:
+            return "Remove Emojis & Special Symbols"
         }
     }
 }
@@ -521,8 +525,48 @@ enum NamingEngine {
                 return String(scalar)
             }.joined()
             s = normalizedSpaces
+
+        case .stripEmojis:
+            s = stripEmojisAndSpecialSymbols(s)
         }
         return s
+    }
+
+    static func stripEmojisAndSpecialSymbols(_ input: String) -> String {
+        var out = String.UnicodeScalarView()
+        for sc in input.unicodeScalars {
+            // Skip Emoji presentation, variation selectors, ZWJ, keycap combiner, and non-ASCII symbol characters
+            if sc.value == 0xFE0E || sc.value == 0xFE0F || sc.value == 0x200D || sc.value == 0x20E3 {
+                continue
+            }
+            if !sc.isASCII && (sc.properties.isEmojiPresentation || sc.properties.isEmoji || CharacterSet.symbols.contains(sc)) {
+                continue
+            }
+            // Replace typographic ellipsis / curly dashes / non-ASCII punctuation cleanly
+            if sc.value == 0x2026 { // …
+                continue
+            }
+            if sc.value == 0x2013 || sc.value == 0x2014 { // en-dash / em-dash
+                out.append(UnicodeScalar(0x2D)!) // "-"
+                continue
+            }
+            if sc.value == 0x201C || sc.value == 0x201D || sc.value == 0x201E || sc.value == 0x00AB || sc.value == 0x00BB {
+                continue
+            }
+            if sc.value == 0x2018 || sc.value == 0x2019 {
+                out.append(UnicodeScalar(0x27)!) // "'"
+                continue
+            }
+            // Keep ASCII & normal letters/numbers/punctuation (preserves German umlauts & European letters)
+            if sc.isASCII || CharacterSet.letters.contains(sc) || CharacterSet.decimalDigits.contains(sc) || CharacterSet.whitespaces.contains(sc) {
+                out.append(sc)
+            }
+        }
+        let collapsed = String(out)
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed.trimmingCharacters(in: CharacterSet(charactersIn: " _-"))
     }
 
     /// Parses "Display Name <user@host.tld>" into (name, email)

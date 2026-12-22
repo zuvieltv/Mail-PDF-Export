@@ -56,7 +56,7 @@ Download the latest ready-to-use macOS app (`Mail-PDF-Export.zip` + `Mail-PDF-Ex
   - **Mail PDFs & PDF Attachments**
   - **Mail PDFs only**
   - **PDF Attachments only**
-  Uses Apple's native on-device **Vision** framework (German & English, hardware-accelerated) to embed an invisible, Spotlight-searchable text layer into scanned PDFs and image-based emails — while preserving original vector sharpness and every clickable PDF link annotation. Pages that already contain complete selectable text are left untouched.
+  Uses Apple's native on-device **Vision** framework (German & English, hardware-accelerated with parallel background OCR on Apple Silicon) to embed an invisible, Spotlight-searchable text layer into scanned PDFs and image-based emails — while preserving original vector sharpness and every clickable PDF link annotation. Pages that already contain complete selectable text are left untouched.
 - **Automatic Date Subfolders (`Date subfolders` selector, `Workflow → Date Subfolders`, or inside `File Naming & Subfolders…`):**
   Organizes exported Mail PDFs and attachments automatically using ISO-8601 calendar weeks (`KW01`–`KW53`):
   `Off`, `Year / Month / KW` (`2026/12/KW51/`), `Year / Month` (`2026/12/`), `Year / KW` (`2026/KW51/`), `Month / KW` (`2026-12/KW51/`), `Year only`, `Month only`, `KW only`.

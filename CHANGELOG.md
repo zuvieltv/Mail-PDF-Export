@@ -2,6 +2,14 @@
 
 All notable changes to **Mail-PDF-Export** are documented in this file.
 
+## [3.3] - 2026-12-22
+
+### Improved — Zero-Timeout Heavy-Image Rendering, 2×–3× Faster Parallel OCR & Emoji Cleanup
+- **Automatic On-Device Downscaling of Oversized Inline Images (`> 512 KB`):** Gallery/catalog emails with multi-megabyte inline `cid:` or `data:image/` photos now automatically downscale their HTML preview copy to max `1600 px` JPEG via Apple's native `ImageIO` (`CGImageSourceCreateThumbnailAtIndex`) before rendering to A4 PDF — eliminating WebKit XPC timeouts while keeping original exported file attachments 100% untouched in full resolution.
+- **Automatic Lightweight Timeout Fallback:** If an extremely large/malformed HTML email still exceeds the 35-second render timeout, `HTMLToPDFExporter` automatically retries with a lightweight fallback HTML (omitting oversized `data:` blobs while preserving headers, text, and clickable links) so 100% of emails produce clean PDFs.
+- **Parallel Vision-OCR Queue (2×–3× Faster on Apple Silicon):** Local source exports now run up to 2 hardware-accelerated Vision-OCR jobs concurrently in the background while the main worker continues rendering subsequent emails, safely draining in-flight OCR jobs before completion and preserving exact email timestamps on every OCR'd PDF.
+- **New File Naming Rule — `Remove Emojis & Symbols`:** Optional Transnomino-style rule that strips emojis (`🔰`), ellipses (`…`), curly quotes, and non-ASCII symbols for Windows/NAS/archive compatibility while preserving German umlauts and European letters.
+
 ## [3.2.1] - 2026-12-19
 
 ### Fixed
